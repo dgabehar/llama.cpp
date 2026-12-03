@@ -106,6 +106,25 @@ applies to this fork too, not just upstream contributions (`AGENTS.md`'s
 push/PR restriction is written for upstream, but this fork follows the same
 discipline by standing convention).
 
+## K-pool layout cost under speculative decode (cherry-picks, added 2026-12-02)
+
+On gabesrv10, Qwen3.8-Flash-Next (qwen4exp) with speculative decode left the GPU idle 43% of the time: each rejected draft
+is a sequence edit, and `kpool_layout_update` rebuilt the whole k-pool layout, a cost linear in context. Measurement:
+home-infrastructure `docs/work-in-progress/Vulkan-AMD-Optimization/TRACK-vulkan-amd-stats.md`.
+
+Cherry-picked from upstream, both without conflicts, ahead of the next sync (drop in favor of upstream's copy then):
+- `08a9b3589` (#32137): an edit after `pos_min` keeps the layout before the edited position.
+- `6792507b7` (#32519): the indexer scores only the pools of the ubatch's sequences.
+
+No semantic conflict with fork changes: only these two commits change `src/llama-memory-hybrid-idx.*` after the
+`202c1a229` base, the fork has no patch on those files, and a state restore still stales the whole sequence.
+
+Checked on CPU: `ctest -LE model` 71/73 (`test-conversion-fp8` and `test-kv-cache-scales` need `torch`, not installed);
+`test-llama-archs` all 151 pass, with the new draft rollback check for qwen4exp and glm5-next. With a temporary assert, the
+updated layout matched a full rebuild in a random mix of rollbacks, `seq_rm`, `seq_cp`, `seq_keep` and state save/restore
+(unified and per-stream) on a random qwen4exp model. Mean `kpool_layout_update` time after a rollback, same model:
+239 us -> 4.3 us at 7K cells, 1317 us -> 5.3 us at 32K cells. Not measured on the fleet GPU or at 140K.
+
 ## Upstream sync 2026-11-10 (merged upstream `202c1a229`, added 2026-11-10)
 
 Branch `upstream-sync-2026-11-10` (worktree `.worktrees/2026-11-10-d5271ec7-upstream-sync`): `git merge upstream/master`

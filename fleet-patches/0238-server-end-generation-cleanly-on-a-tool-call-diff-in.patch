@@ -76,7 +76,7 @@ Assisted-by: Claude Sonnet 5
  6 files changed, 110 insertions(+), 3 deletions(-)
 
 diff --git a/common/chat.cpp b/common/chat.cpp
-index 1c1533325c..8d2d8a140b 100644
+index 1c1533325..8d2d8a140 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -294,7 +294,7 @@ std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const comm
@@ -89,7 +89,7 @@ index 1c1533325c..8d2d8a140b 100644
  
      if (!msg_prv.tool_calls.empty()) {
 diff --git a/common/chat.h b/common/chat.h
-index 0e1423a5a3..5cfe78c73c 100644
+index 0e1423a5a..5cfe78c73 100644
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -13,6 +13,7 @@
@@ -118,7 +118,7 @@ index 0e1423a5a3..5cfe78c73c 100644
      std::string           reasoning_content_delta;
      std::string           content_delta;
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index 9f96e1084e..993730a971 100644
+index 9f96e1084..993730a97 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -7872,6 +7872,41 @@ static void test_msg_diffs_compute() {
@@ -164,7 +164,7 @@ index 9f96e1084e..993730a971 100644
  
  int main(int argc, char ** argv) {
 diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
-index 78169e9a5d..ec3b436d54 100644
+index 78169e9a5..ec3b436d5 100644
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
 @@ -566,6 +566,19 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()>
@@ -188,7 +188,7 @@ index 78169e9a5d..ec3b436d54 100644
              if (result->is_stop()) {
                  received_count++;
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index 25eb4a24fa..71a6e13cf7 100644
+index 25eb4a24f..71a6e13cf 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
 @@ -174,7 +174,23 @@ common_chat_msg task_result_state::update_chat_msg(
@@ -243,7 +243,7 @@ index 25eb4a24fa..71a6e13cf7 100644
          auto & last_json = deltas[deltas.size() - 1];
          GGML_ASSERT(last_json.at("choices").size() >= 1);
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 752595b0fb..fea293752a 100644
+index 752595b0f..fea293752 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
 @@ -112,6 +112,12 @@ struct task_result_state {

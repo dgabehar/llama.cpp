@@ -381,6 +381,11 @@ re-derive the equivalent change against the new upstream code, `git am
 | 0347 | `7571530fa` | Restore the fork's concat-free conv-state store, fix three more merge regressions |
 | 0348 | `842d35e4f` | FLEET: Upstream sync 2026-11-10 entry, regenerated patch mirror, refreshed flag checklist |
 | 0349 | `d54e7fdd0` | FLEET: correct the 2026-11-10 sync's wrong grammar-regression attribution |
+| 0350 | `4c2b9bf62` | llama : keep the k-pool layout prefix on sequence edits (#32137) |
+| 0351 | `74a08fb53` | llama : score only the k-pools of the ubatch sequences in QSA (#32519) |
+
+0350 and 0351 are upstream cherry-picks added 2026-12-02 (see FLEET.md, "K-pool layout cost under speculative decode");
+mirror regenerated then with the same `BASE`, `TIP=HEAD`, no `EXCLUDE` (351 patches).
 
 The `split-balance` / `vulkan: size submit batches` patches are the speed-aware
 split and pipeline fixes (see FLEET.md, "Speed-aware split and pipeline

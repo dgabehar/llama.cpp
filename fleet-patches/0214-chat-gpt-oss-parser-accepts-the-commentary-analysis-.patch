@@ -20,7 +20,7 @@ Claude-Session: https://claude.ai/code/session_01BidfYiPxg2nUvGVowCgTPK
  2 files changed, 11 insertions(+), 1 deletion(-)
 
 diff --git a/common/parsers/gpt-oss.cpp b/common/parsers/gpt-oss.cpp
-index 00beb41a47..ca62021c92 100644
+index 00beb41a4..ca62021c9 100644
 --- a/common/parsers/gpt-oss.cpp
 +++ b/common/parsers/gpt-oss.cpp
 @@ -77,7 +77,9 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
@@ -35,7 +35,7 @@ index 00beb41a47..ca62021c92 100644
          if (extract_reasoning) {
              p.rule("analysis", start_analysis + p.reasoning(content) + end);
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index ef68d4dd7d..706ac3d1e5 100644
+index ef68d4dd7..706ac3d1e 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -6654,6 +6654,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {

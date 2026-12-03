@@ -14,7 +14,7 @@ Claude-Session: https://claude.ai/code/session_01BidfYiPxg2nUvGVowCgTPK
 
 diff --git a/.github/workflows/sync-fleet-patches.yml b/.github/workflows/sync-fleet-patches.yml
 deleted file mode 100644
-index 35509aa10..000000000
+index 35509aa103..0000000000
 --- a/.github/workflows/sync-fleet-patches.yml
 +++ /dev/null
 @@ -1,107 +0,0 @@

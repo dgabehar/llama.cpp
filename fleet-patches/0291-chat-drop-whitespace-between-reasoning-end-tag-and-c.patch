@@ -35,7 +35,7 @@ Assisted-by: Claude Sonnet 5
  1 file changed, 9 insertions(+), 1 deletion(-)
 
 diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
-index b78789d8c0..f929546445 100644
+index b78789d8c..f92954644 100644
 --- a/common/chat-auto-parser-generator.cpp
 +++ b/common/chat-auto-parser-generator.cpp
 @@ -161,10 +161,18 @@ common_peg_parser analyze_content::build_parser(parser_build_context & ctx) cons
