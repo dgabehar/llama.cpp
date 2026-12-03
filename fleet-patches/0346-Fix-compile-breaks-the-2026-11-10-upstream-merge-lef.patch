@@ -22,7 +22,7 @@ Assisted-by: Claude Sonnet
  5 files changed, 21 insertions(+), 19 deletions(-)
 
 diff --git a/common/fit.cpp b/common/fit.cpp
-index c4da4de88..2d673c198 100644
+index c4da4de889..2d673c198d 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -309,17 +309,18 @@ common_device_memory_data_vec common_get_device_memory_data(
@@ -63,7 +63,7 @@ index c4da4de88..2d673c198 100644
                  for (size_t id = 0; id < devs.size(); id++) {
                      if (devs_extra[je] == devs[id]) {
 diff --git a/common/fit.h b/common/fit.h
-index 34a6f6d04..298985a7c 100644
+index 34a6f6d040..298985a7c2 100644
 --- a/common/fit.h
 +++ b/common/fit.h
 @@ -104,7 +104,7 @@ void common_fit_last_graph_nodes(int32_t & pp, int32_t & tg);
@@ -76,7 +76,7 @@ index 34a6f6d04..298985a7c 100644
                 const llama_context_params * cparams,
         const common_fit_extra_model * extra,
 diff --git a/common/split-balance.cpp b/common/split-balance.cpp
-index e94f3f28d..3ae558fd2 100644
+index e94f3f28d2..3ae558fd26 100644
 --- a/common/split-balance.cpp
 +++ b/common/split-balance.cpp
 @@ -1435,7 +1435,7 @@ void common_split_balance_apply(
@@ -107,7 +107,7 @@ index e94f3f28d..3ae558fd2 100644
              LOG_WRN("%s: could not measure device memory (%s), keeping the memory split\n", __func__, e.what());
              return;
 diff --git a/src/models/clover-moe.cpp b/src/models/clover-moe.cpp
-index 9caaa5630..e06fa95e0 100644
+index 9caaa56309..e06fa95e0b 100644
 --- a/src/models/clover-moe.cpp
 +++ b/src/models/clover-moe.cpp
 @@ -327,13 +327,13 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
@@ -127,7 +127,7 @@ index 9caaa5630..e06fa95e0 100644
  
      ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0dccf160f..5db5663cf 100644
+index 0dccf160f0..5db5663cf3 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -2900,7 +2900,7 @@ private:

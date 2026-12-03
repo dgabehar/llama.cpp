@@ -13,7 +13,7 @@ Subject: [PATCH] model: K2 Horizon gguf conversion code
  create mode 100644 conversion/k2_horizon.py
 
 diff --git a/conversion/__init__.py b/conversion/__init__.py
-index 051ddf99d..093f6427d 100644
+index 051ddf99dc..093f6427d5 100644
 --- a/conversion/__init__.py
 +++ b/conversion/__init__.py
 @@ -140,6 +140,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
@@ -26,7 +26,7 @@ index 051ddf99d..093f6427d 100644
      "KimiK3ForConditionalGeneration": "kimi_k3",
 diff --git a/conversion/k2_horizon.py b/conversion/k2_horizon.py
 new file mode 100644
-index 000000000..d3f5af923
+index 0000000000..d3f5af9236
 --- /dev/null
 +++ b/conversion/k2_horizon.py
 @@ -0,0 +1,196 @@
@@ -227,7 +227,7 @@ index 000000000..d3f5af923
 +
 +
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 1e0a6b18a..917f1cb48 100644
+index 1e0a6b18ac..917f1cb484 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
 @@ -222,6 +222,8 @@ class Keys:
@@ -317,7 +317,7 @@ index 1e0a6b18a..917f1cb48 100644
  
  # tensors that will not be serialized
 diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
-index 4f1f8e5a5..e814691d7 100644
+index 4f1f8e5a5d..e814691d7a 100644
 --- a/gguf-py/gguf/gguf_writer.py
 +++ b/gguf-py/gguf/gguf_writer.py
 @@ -1621,6 +1621,12 @@ class GGUFWriter:
@@ -334,7 +334,7 @@ index 4f1f8e5a5..e814691d7 100644
  
      def add_diffusion_shift_logits(self, value: bool) -> None:
 diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
-index cef04d082..6bd2ceae2 100644
+index cef04d0827..6bd2ceae23 100644
 --- a/gguf-py/gguf/tensor_mapping.py
 +++ b/gguf-py/gguf/tensor_mapping.py
 @@ -399,6 +399,7 @@ class TensorNameMap:
