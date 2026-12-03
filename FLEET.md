@@ -137,8 +137,11 @@ Fork change on top: `seq_rm` refuses (returns false) a removal in a qwen4exp seq
 shared with another sequence. Before this, removing 4 tokens from the middle of a `seq_cp` copy overwrote a pooled key
 and changed the output of the source sequence.
 
-Pending gates: Vulkan run, real-model speculative parity, slot save/restore, 140K timing, fleet speculative benchmark,
-graph reuse with 2 active slots.
+Flash run 2026-12-03 (8060S): Vulkan `--kpool` is correct, but qwen4exp needs a Vulkan limit (about 2e-07, same as a
+build that always rebuilds). Perplexity and speculative parity match. Fleet spec bench 1.015x. 140K tg 1.096x. Idle share
+at 140K 15.1% to 4.6% (the bench did not reproduce the 43% production idle). Save/restore text differs from live text in
+the deployed build too. The 2 active slot throughput gate failed as written, but the control build also varies run to run.
+Numbers: home-infrastructure `TRACK-vulkan-amd-stats.md`.
 
 ## Upstream sync 2026-11-10 (merged upstream `202c1a229`, added 2026-11-10)
 
