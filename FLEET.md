@@ -116,6 +116,9 @@ Cherry-picked from upstream, both without conflicts, ahead of the next sync (dro
 - `08a9b3589` (#32137): an edit after `pos_min` keeps the layout before the edited position.
 - `6792507b7` (#32519): the indexer scores only the pools of the ubatch's sequences.
 
+Fork commits: `4c2b9bf62` (#32137) and `74a08fb53` (#32519), mirrored as patches 0350 and 0351 ; the review follow-up below is patch 0352 (mirror = 352 patches).
+Rollback anchor: `93a546f15`.
+
 No semantic conflict with fork changes: only these two commits change `src/llama-memory-hybrid-idx.*` after the
 `202c1a229` base, the fork has no patch on those files, and a state restore still stales the whole sequence.
 
@@ -123,7 +126,19 @@ Checked on CPU: `ctest -LE model` 71/73 (`test-conversion-fp8` and `test-kv-cach
 `test-llama-archs` all 151 pass, with the new draft rollback check for qwen4exp and glm5-next. With a temporary assert, the
 updated layout matched a full rebuild in a random mix of rollbacks, `seq_rm`, `seq_cp`, `seq_keep` and state save/restore
 (unified and per-stream) on a random qwen4exp model. Mean `kpool_layout_update` time after a rollback, same model:
-239 us -> 4.3 us at 7K cells, 1317 us -> 5.3 us at 32K cells. Not measured on the fleet GPU or at 140K.
+239 us -> 4.3 us at 7K cells, 1317 us -> 5.3 us at 32K cells. These timings are CPU only, on a random model. The build
+type, the host and the timing harness were not recorded, and the temporary assert and harness are not in the tree.
+
+`test-llama-archs --kpool` (ctest `test-llama-archs-kpool`: drafts with partial accept, sequence edits, shared contexts,
+top-k 131072 and 8) passes 20/20 on CPU (2026-12-03). Mutation check: with the staling in `seq_rm` removed, the edits
+check fails at top-k 8 for both models. The qwen4exp test model reacts weakly to block selection, so its limit is 1e-9.
+
+Fork change on top: `seq_rm` refuses (returns false) a removal in a qwen4exp sequence that leaves a hole before cells
+shared with another sequence. Before this, removing 4 tokens from the middle of a `seq_cp` copy overwrote a pooled key
+and changed the output of the source sequence.
+
+Pending gates: Vulkan run, real-model speculative parity, slot save/restore, 140K timing, fleet speculative benchmark,
+graph reuse with 2 active slots.
 
 ## Upstream sync 2026-11-10 (merged upstream `202c1a229`, added 2026-11-10)
 

@@ -177,6 +177,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --kpool                  Check the k-pool indexer with drafts, sequence edits and shared contexts\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -984,56 +985,302 @@ static bool check_causal_attn_toggle(
     return ok;
 }
 
-// speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
-// the logits of the token must match a decode without drafts
-static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
-    const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
-    const uint32_t n_tokens    = tokens.size();
-    const uint32_t n_draft_max = 2;
-
+static llama_context_ptr init_kpool_ctx(llama_model * model, uint32_t n_seq_max = 1, bool unified = true, uint32_t n_rs_seq = 0) {
     llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx           = 0;
+    ctx_params.n_ctx           = 768;
     ctx_params.n_threads       = 4;
     ctx_params.n_threads_batch = 4;
     ctx_params.n_ubatch        = 64;
-    ctx_params.n_rs_seq        = n_draft_max;
+    ctx_params.n_seq_max       = n_seq_max;
+    ctx_params.kv_unified      = unified;
+    ctx_params.n_rs_seq        = n_rs_seq;
 
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
+    return lctx;
+}
+
+static void decode_batch(llama_context * lctx, common_batch & batch) {
+    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+}
+
+// nmse of output i of the last decode against row i_ref of logits_ref
+static double nmse_ith(llama_context * lctx, int32_t i, const std::vector<float> & logits_ref, size_t i_ref) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(lctx)));
+    const float * logits = llama_get_logits_ith(lctx, i);
+    if (logits == nullptr) {
+        throw std::runtime_error("no logits");
+    }
+    const double res = nmse(
+        std::vector<float>(logits_ref.begin() + i_ref*n_vocab, logits_ref.begin() + (i_ref + 1)*n_vocab),
+        std::vector<float>(logits, logits + n_vocab));
+    return std::isnan(res) ? INFINITY : res;
+}
+
+// speculative decoding: each step decodes a token and up to n_draft_max drafts, accepts some of them and rejects the rest
+// the logits of the token and the accepted drafts must match logits_ref, a decode without drafts
+// returns the worst nmse of a position
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens    = tokens.size();
+    const uint32_t n_draft_max = 2;
+
+    // {drafted, accepted}
+    const std::pair<uint32_t, uint32_t> steps[] = { {0, 0}, {1, 0}, {2, 0}, {2, 1}, {1, 1}, {2, 2} };
+
+    llama_context_ptr lctx = init_kpool_ctx(model, 1, true, n_draft_max);
 
     common_batch batch(lctx.get());
     for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
         batch.add(tokens[pos], pos, 0, false);
     }
-    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
-        throw std::runtime_error("failed to decode batch");
-    }
+    decode_batch(lctx.get(), batch);
 
-    std::vector<float> logits;
-    std::vector<float> ref;
-    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+    double worst = 0.0;
+    uint32_t pos = n_tokens/2;
+    for (size_t step = 0; pos < n_tokens; step++) {
+        const auto & st = steps[step % (sizeof(steps)/sizeof(steps[0]))];
+        const uint32_t n_draft = std::min(st.first, n_tokens - 1 - pos);
+        const uint32_t n_acc   = std::min(st.second, n_draft);
+
         batch.clear();
-        batch.add(tokens[pos], pos, 0, true);
-        const uint32_t n_draft = pos % (n_draft_max + 1);
-        for (uint32_t i = 1; i <= n_draft; i++) {
-            batch.add((tokens[pos] + i) % n_vocab, pos + i, 0, true);
+        for (uint32_t i = 0; i <= n_draft; i++) {
+            batch.add(i <= n_acc ? tokens[pos + i] : (tokens[pos + i] + 1) % n_vocab, pos + i, 0, true);
         }
-        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
-            throw std::runtime_error("failed to decode batch");
+        decode_batch(lctx.get(), batch);
+
+        for (uint32_t i = 0; i <= n_acc; i++) {
+            worst = std::max(worst, nmse_ith(lctx.get(), i, logits_ref, pos + i));
         }
 
-        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
-        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
-        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
-
-        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+        pos += 1 + n_acc;
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos, -1)) {
             throw std::runtime_error("failed to reject the drafts");
         }
     }
 
-    return nmse(ref, logits);
+    return worst;
+}
+
+// edits that leave later cells in place, in the middle of the sequence and at or before its first position
+// the reference is a restore of the edited state into a new context, which groups the whole sequence again
+static double check_kpool_edits(llama_model * model, const std::vector<llama_token> & tokens) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_probe = 7;
+
+    llama_context_ptr lctx = init_kpool_ctx(model);
+
+    common_batch batch(lctx.get());
+    llama_pos pos = 0;
+    for (; pos < 41; pos++) {
+        batch.add(tokens[pos], pos, 0, false);
+    }
+    decode_batch(lctx.get(), batch);
+
+    // {p0, p1}: middle, head, at the new first position, middle again
+    const std::pair<llama_pos, llama_pos> edits[] = { {13, 16}, {0, 5}, {5, 7}, {30, 34} };
+
+    double worst = 0.0;
+    for (const auto & edit : edits) {
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, edit.first, edit.second)) {
+            throw std::runtime_error("failed to remove a range");
+        }
+
+        std::vector<uint8_t> state(llama_state_seq_get_size(lctx.get(), 0));
+        if (llama_state_seq_get_data(lctx.get(), state.data(), state.size(), 0) != state.size()) {
+            throw std::runtime_error("failed to save the sequence");
+        }
+        llama_context_ptr lctx_ref = init_kpool_ctx(model);
+        if (llama_state_seq_set_data(lctx_ref.get(), state.data(), state.size(), 0) != state.size()) {
+            throw std::runtime_error("failed to restore the sequence");
+        }
+
+        batch.clear();
+        for (uint32_t i = 0; i < n_probe; i++, pos++) {
+            batch.add(tokens[pos], pos, 0, true);
+        }
+        decode_batch(lctx_ref.get(), batch);
+        std::vector<float> ref;
+        for (uint32_t i = 0; i < n_probe; i++) {
+            const float * logits = llama_get_logits_ith(lctx_ref.get(), i);
+            if (logits == nullptr) {
+                throw std::runtime_error("no logits");
+            }
+            ref.insert(ref.end(), logits, logits + n_vocab);
+        }
+        decode_batch(lctx.get(), batch);
+        for (uint32_t i = 0; i < n_probe; i++) {
+            worst = std::max(worst, nmse_ith(lctx.get(), i, ref, i));
+        }
+    }
+
+    return worst;
+}
+
+// sequences that share a context, each must match a decode of that sequence alone
+static double check_kpool_multi_seq(llama_model * model, const std::vector<llama_token> & tokens, bool unified) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_context_ptr lctx = init_kpool_ctx(model, 3, unified, 4);
+    llama_memory_t mem = llama_get_memory(lctx.get());
+    common_batch batch(lctx.get());
+
+    struct seq_data {
+        std::vector<llama_token> tokens;
+        std::vector<float>       logits_ref;
+        llama_pos                n = 0;
+    };
+    seq_data seqs[3];
+
+    auto set_tokens = [&](llama_seq_id s, std::vector<llama_token> toks) {
+        llama_context_ptr lctx_ref = init_kpool_ctx(model);
+        seqs[s].logits_ref = get_logits(model, lctx_ref.get(), toks);
+        seqs[s].tokens     = std::move(toks);
+    };
+    auto slice = [&](size_t i0, size_t i1) {
+        return std::vector<llama_token>(tokens.begin() + i0, tokens.begin() + i1);
+    };
+    // dst takes the cells of src, then goes on with the tokens from i0
+    auto fork = [&](llama_seq_id src, llama_seq_id dst, size_t i0) {
+        std::vector<llama_token> toks(seqs[src].tokens.begin(), seqs[src].tokens.begin() + seqs[src].n);
+        const auto tail = slice(i0, i0 + 48);
+        toks.insert(toks.end(), tail.begin(), tail.end());
+        llama_memory_seq_cp(mem, src, dst, -1, -1);
+        set_tokens(dst, std::move(toks));
+        seqs[dst].n = seqs[src].n;
+    };
+
+    double worst = 0.0;
+    // one batch with the next count tokens of each sequence in ids, interleaved, then n_draft wrong tokens for each, which are rejected
+    auto step = [&](const std::vector<llama_seq_id> & ids, uint32_t count, uint32_t n_draft = 0) {
+        batch.clear();
+        std::vector<std::pair<llama_seq_id, llama_pos>> entries;
+        for (uint32_t i = 0; i < count + n_draft; i++) {
+            for (const llama_seq_id s : ids) {
+                const llama_pos   p = seqs[s].n + i;
+                const llama_token t = seqs[s].tokens.at(p);
+                batch.add(i < count ? t : (t + 1) % n_vocab, p, s, true);
+                entries.emplace_back(s, p);
+            }
+        }
+        decode_batch(lctx.get(), batch);
+        for (size_t i = 0; i < entries.size(); i++) {
+            const llama_seq_id s = entries[i].first;
+            if (entries[i].second < seqs[s].n + (llama_pos) count) {
+                worst = std::max(worst, nmse_ith(lctx.get(), i, seqs[s].logits_ref, entries[i].second));
+            }
+        }
+        for (const llama_seq_id s : ids) {
+            seqs[s].n += count;
+            if (n_draft > 0 && !llama_memory_seq_rm(mem, s, seqs[s].n, -1)) {
+                throw std::runtime_error("failed to reject the drafts");
+            }
+        }
+    };
+
+    set_tokens(0, slice(0, 70));
+    set_tokens(2, slice(50, 120));
+    step({0}, 22);
+    fork(0, 1, 70);
+    step({2}, 23);
+    step({0, 1}, 9);
+    step({2, 0}, 5);
+    for (int i = 0; i < 6; i++) {
+        step({1, 2}, 1);
+    }
+    step({0, 1, 2}, 2);
+
+    // an edit on a sequence, then a ubatch without it, then a decode on it
+    step({1}, 1, 2);
+    step({0}, 5);
+    step({1}, 4);
+    step({2}, 2, 2);
+    step({0, 1}, 1, 2);
+    step({2}, 3);
+
+    // an edit at the first position of an absent sequence
+    llama_memory_seq_rm(mem, 2, -1, -1);
+    set_tokens(2, slice(3, 70));
+    seqs[2].n = 0;
+    step({0, 1}, 3);
+    step({2}, 30);
+
+    // sequence 2 now shares all cells of sequence 1
+    llama_memory_seq_rm(mem, 2, -1, -1);
+    fork(1, 2, 20);
+    step({0}, 2);
+    step({2}, 6);
+    step({0, 1, 2}, 4);
+
+    // the source of the shared prefix goes away
+    llama_memory_seq_rm(mem, 0, -1, -1);
+    step({1, 2}, 3, 2);
+    step({1, 2}, 5);
+
+    return worst;
+}
+
+// remove one pool size of tokens from a sequence copy, each sequence must then match a context that holds only that sequence
+// pools in cell order must refuse a hole before shared cells, both sequences would end different pools on the same cell
+static double check_kpool_shared_edit(llama_model * model, const std::vector<llama_token> & tokens, bool by_order) {
+    const uint32_t n_base  = 40;
+    const uint32_t n_probe = 7;
+
+    double worst = 0.0;
+    for (const llama_pos p0 : { 0, 1, 5, 9, 13, 21 }) {
+        llama_context_ptr lctx = init_kpool_ctx(model, 2);
+        llama_context_ptr lctx_ref[2] = { init_kpool_ctx(model), init_kpool_ctx(model) };
+
+        for (llama_context * c : { lctx.get(), lctx_ref[0].get(), lctx_ref[1].get() }) {
+            common_batch batch_base(c);
+            for (uint32_t pos = 0; pos < n_base; pos++) {
+                batch_base.add(tokens[pos], pos, 0, false);
+            }
+            decode_batch(c, batch_base);
+        }
+        common_batch batch(lctx.get());
+
+        llama_memory_seq_cp(llama_get_memory(lctx.get()), 0, 1, -1, -1);
+        const bool removed = llama_memory_seq_rm(llama_get_memory(lctx.get()), 1, p0, p0 + 4);
+        if (removed != (!by_order || p0 == 0)) {
+            throw std::runtime_error("unexpected result of a range removal on shared cells");
+        }
+        if (removed && !llama_memory_seq_rm(llama_get_memory(lctx_ref[1].get()), 0, p0, p0 + 4)) {
+            throw std::runtime_error("failed to remove a range");
+        }
+
+        batch.clear();
+        for (uint32_t pos = n_base; pos < n_base + n_probe; pos++) {
+            batch.add(tokens[pos], pos, 0, true);
+            batch.add(tokens[pos], pos, 1, true);
+        }
+        decode_batch(lctx.get(), batch);
+
+        for (llama_seq_id s = 0; s < 2; s++) {
+            common_batch batch_ref(lctx_ref[s].get());
+            for (uint32_t pos = n_base; pos < n_base + n_probe; pos++) {
+                batch_ref.add(tokens[pos], pos, 0, true);
+            }
+            decode_batch(lctx_ref[s].get(), batch_ref);
+
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+            double worst_seq = 0.0;
+            for (uint32_t i = 0; i < n_probe; i++) {
+                const float * logits = llama_get_logits_ith(lctx_ref[s].get(), i);
+                if (logits == nullptr) {
+                    throw std::runtime_error("no logits");
+                }
+                worst_seq = std::max(worst_seq, nmse_ith(lctx.get(), 2*i + s, std::vector<float>(logits, logits + n_vocab), 0));
+            }
+            worst = std::max(worst, worst_seq);
+        }
+    }
+
+    return worst;
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1531,6 +1778,53 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     return all_ok ? 0 : 1;
 }
 
+// the k-pool indexer checks, also with a top-k that selects few blocks, so that wrong pooled keys change the logits
+static int test_kpool(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN4EXP, LLM_ARCH_GLM5_NEXT }) {
+        if (!arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (target_backend != nullptr && strcmp(target_backend, ggml_backend_dev_name(dev)) != 0) {
+                continue;
+            }
+            for (const uint32_t top_k : { 131072u, 8u }) {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+                const std::string key = std::string(llama_arch_name(arch)) + ".attention.indexer.top_k";
+                gguf_set_val_u32(gguf_ctx.get(), key.c_str(), top_k);
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {dev});
+
+                llama_context_ptr lctx = init_kpool_ctx(model.get());
+                const std::vector<float> logits_ref = get_logits(model.get(), lctx.get(), tokens);
+                lctx.reset();
+
+                const std::pair<const char *, double> results[] = {
+                    { "rollback",          check_draft_rollback (model.get(), tokens, logits_ref) },
+                    { "edits",             check_kpool_edits    (model.get(), tokens)             },
+                    { "multi-seq unified", check_kpool_multi_seq(model.get(), tokens, true)       },
+                    { "multi-seq streams", check_kpool_multi_seq(model.get(), tokens, false)      },
+                    { "shared edit",       check_kpool_shared_edit(model.get(), tokens, arch == LLM_ARCH_QWEN4EXP) },
+                };
+                for (const auto & res : results) {
+                    // the qwen4exp test model reacts weakly to the block selection (about 1e-6), so its limit is tight
+                    const bool ok = res.second <= (arch == LLM_ARCH_QWEN4EXP ? 1e-9 : 1e-4);
+                    n_tests++;
+                    n_failed += ok ? 0 : 1;
+                    LOG("%10s %6s top_k %6u %-18s worst NMSE %.2e %s\n", llama_arch_name(arch), ggml_backend_dev_name(dev), top_k, res.first, res.second, ok ? "OK" : "FAIL");
+                }
+            }
+        }
+    }
+
+    LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    return n_tests > 0 && n_failed == 0 ? 0 : 1;
+}
+
 struct kv_shift_move {
     llama_pos p0;
     llama_pos p1;
@@ -1858,6 +2152,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool kpool = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -1927,6 +2222,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--kpool") == 0) {
+            kpool = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -1947,6 +2244,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (kpool) {
+            return test_kpool(arch_filter, seed, stdev, target_backend);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

@@ -180,6 +180,19 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // pools in cell order: a hole before shared cells gives two sequences different pools with the same rep row
+    if (mem_idx && hparams_idx.indexer_kpool_by_order && seq_id >= 0 && (uint32_t) seq_id < mem_idx->get_n_seq_max() && p0 < p1) {
+        const auto & cells = mem_idx->get_cells(mem_idx->get_n_stream() == 1 ? 0 : mem_idx->get_stream(seq_id));
+        const auto & sp    = cells.seq_pos_get(seq_id);
+
+        const auto first = sp.lower_bound({ p0, 0 });
+        const auto last  = sp.lower_bound({ p1, 0 });
+        if (first != sp.begin() && first != last &&
+                std::any_of(last, sp.end(), [&](const auto & e) { return cells.seq_count(e.second) > 1; })) {
+            return false;
+        }
+    }
+
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
@@ -382,8 +395,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     return *kpool_lay;
 }
 
-// Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
-// append. A sequence edit can regroup them, and mem_idx_stale tells us it happened.
+// Pools are fixed by the positions relative to the sequence's first one, so the layout survives an append.
+// A sequence edit can regroup the pools from the edited position on, mem_idx_stale gives that position.
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update() {
     GGML_ASSERT(mem_idx != nullptr);
 
@@ -632,7 +645,7 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // 1. cpy_k writes each token's key | gate into its idx cache row, pooled slot are zeroed.
 // 2. This marks the pools the ubatch touches or completes as new, during decode that's one pool every kpool tokens, zero elsewise.
 // 3. The graph pools only the new pools and set_rows each result into the pooled slot of the pool's last member row.
-// 4. All pools are gathered in one get_rows via pool_cells, fresh ones just written, older ones from whatever batch last wrote them.
+// 4. The pools of the ubatch's sequences are gathered in one get_rows via pool_cells, fresh ones just written, older ones from whatever batch last wrote them.
 // A seq_* edit regroups the pools from the edited position on, so it stales them and the first ubatch of the next batch
 // rebuilds them from the still-valid key | gate rows, rewriting the (possibly different) rep rows.
 // Orphaned pooled slots are never cleared, a slot is only ever read through pool_cells, which follows the current grouping.

@@ -258,6 +258,16 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# the other test-llama-archs runs only save models, this one decodes and compares
+if (GGML_CPU)
+    llama_test(
+        test-llama-archs
+        NAME test-llama-archs-kpool
+        LABEL "main behavior backend"
+        ARGS --kpool -s 1 -b CPU
+    )
+endif()
+
 llama_build(test-state-capture.cpp)
 
 llama_test(
