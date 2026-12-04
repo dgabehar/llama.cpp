@@ -2201,7 +2201,8 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
                 as_auto->grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, start });
             }
         }
-        if (as_auto && as_auto->generation_prompt == applied.generation_prompt && !as_auto->grammar_triggers.empty()) {
+        if (as_auto && as_auto->generation_prompt == applied.generation_prompt &&
+            (!as_auto->grammar_triggers.empty() || !as_auto->extra_call_openers.empty())) {
             bool tag_like          = true;
             bool patterns_anchored = false;
             for (const auto & trigger : as_auto->grammar_triggers) {

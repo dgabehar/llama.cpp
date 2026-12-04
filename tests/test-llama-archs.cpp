@@ -1218,6 +1218,33 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return worst;
 }
 
+// a decode split into small ubatches must give the logits of a single one: the conv history goes through the cache
+static double check_split_decode(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 7;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    common_batch batch(lctx.get());
+    for (uint32_t pos = 0; pos < tokens.size(); pos++) {
+        batch.add(tokens[pos], pos, 0, true);
+    }
+    decode_batch(lctx.get(), batch);
+
+    double worst = 0.0;
+    for (uint32_t pos = 0; pos < tokens.size(); pos++) {
+        worst = std::max(worst, nmse_ith(lctx.get(), pos, logits_ref, pos));
+    }
+
+    return worst;
+}
+
 // edits that leave later cells in place, in the middle of the sequence and at or before its first position
 // the reference is a restore of the edited state into a new context, which groups the whole sequence again
 static double check_kpool_edits(llama_model * model, const std::vector<llama_token> & tokens) {
@@ -1450,7 +1477,6 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLOVER_MOE:
-        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
@@ -1520,6 +1546,7 @@ static bool moe_implemented(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_REFACT:
         case LLM_ARCH_MINICPM:
         case LLM_ARCH_GRANITE:
@@ -1874,6 +1901,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 status_nmse = "\033[1;31mFAIL\033[0m (toggle)";
                             }
                             test_ok = false;
+                        }
+
+                        // the delta-net models read the conv history and the new tokens as two tensors
+                        if ((arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT ||
+                             arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_CLOVER_MOE) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_split = check_split_decode(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(nmse_split <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (split)";
+                                }
+                                test_ok = false;
+                            }
                         }
 
                         // the k-pool layout is updated in place when drafts are rejected

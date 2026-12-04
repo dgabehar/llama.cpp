@@ -1813,6 +1813,7 @@ class peg_test_builder {
         none.params.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
         none.expect_rules.clear();
         none.expect_reconstruction = false;
+        none.expect_grammar        = false;
         if (none.params.messages.empty()) {
             none.params.messages = { message_user };
         }
@@ -7635,10 +7636,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     {
         auto tst = peg_tester("models/templates/swiss-ai-Apertus-v1.5.jinja", detailed_debug);
 
-        tst.test(R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
+        // fork: under tool_choice none a call is dropped, not returned as content
+        tst.test(R"(Sure.<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
             .tools({ special_function_tool })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
-            .expect_content(R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
+            .expect_content("Sure.")
             .run();
 
         tst.test(R"(<|inner_prefix|>Explain <|tools_prefix|> literally.<|inner_suffix|>Done.)")
@@ -11487,6 +11489,7 @@ int main(int argc, char ** argv) {
             "models/templates/CohereForAI-c4ai-command-r-plus-tool_use.jinja",
             "models/templates/fireworks-ai-llama-3-firefunction-v2.jinja",
             "models/templates/meetkai-functionary-medium-v3.2.jinja",
+            "models/templates/meta-llama-Llama-3.2-3B-Instruct.jinja", // a bare JSON object
         };
         if (g_none_keeps_content != expected_content_only) {
             for (const auto & path : g_none_keeps_content) {

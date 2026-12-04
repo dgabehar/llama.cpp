@@ -23,6 +23,10 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         "</atem:invoke>", "</atem:function_calls>",
     };
 
+    // the grammar is not lazy and has no trigger rule: this is what a call under tool_choice none is cut at
+    // the message token is part of it, an answer may show the markup as text
+    data.extra_call_openers = { "<|message|><atem:function_calls>" };
+
     data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
         { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },

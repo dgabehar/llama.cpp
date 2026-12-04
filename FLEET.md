@@ -21,7 +21,7 @@ below). The old `.github/workflows/sync-with-upstream.yml` (weekly rebase + forc
 `sync-fleet-patches.yml` was removed on 2026-10-08 (mirror patch 0090) -- a rebase + force-push would
 clobber the merge history. `fleet-patches/regenerate.sh` needs `BASE=<last merged upstream sha>
 TIP=origin/fleet-patches EXCLUDE=<old pre-landing tip>` on this branch (see the script header):
-`BASE=202c1a229f5a83d1c9d758ed0f2d43760fa4bab0` (BASE = the upstream commit last merged; 2026-11-10 sync). The 2026-11-04 and 2026-11-10 mirrors (345 and 347 patches) were generated *without* `EXCLUDE`; with `EXCLUDE=38773736370e66abffbdb1af4805612055e87953` the old pre-landing lineage is left out and the mirror shrinks to ~120 patches.
+`BASE=c3e91d61a262592ee475a3f8fd4c48253a0e4432` (BASE = the upstream commit last merged; 2026-12-04 sync). The 2026-11-04 and 2026-11-10 mirrors (345 and 347 patches) were generated *without* `EXCLUDE`; with `EXCLUDE=38773736370e66abffbdb1af4805612055e87953` the old pre-landing lineage is left out and the mirror shrinks to ~120 patches.
 
 ## K2 fixes after the adoption (added 2026-10-08)
 
@@ -73,7 +73,12 @@ kept, so harmony's `^\s+to$` never cuts prose). K2-Horizon has no opt-out any mo
 cuts its Kimi-form openers (`common_chat_params::extra_call_openers`, no grammar trigger).
 
 Still content-only under none (opener is ordinary text, so a call is returned as content, as before): command-r-plus
-(`Action:`), firefunction-v2 (`functools`), functionary v3.2 (`>>>`). None is in the fleet.
+(`Action:`), firefunction-v2 (`functools`), functionary v3.2 (`>>>`), Llama 3.2 (a bare JSON object, upstream #32497
+test cases). None is in the fleet.
+
+Since upstream #29307 (2026-12-04 sync) several parsers build a scanning grammar with no `grammar_triggers`. The
+session then takes the openers from the trigger rule starts (`common_peg_arena::trigger_starts()`); muse-glimmer has no
+trigger rule and sets `extra_call_openers`.
 
 Checks: `test-chat` runs every complete tool_choice auto case again under none and requires no call, no opener in
 the content and the auto case's content (whitespace-trimmed; an unclosed reasoning may keep it as reasoning), runs every reply with no call under none against the template's own none parser (both streamed byte by
@@ -107,6 +112,9 @@ push/PR restriction is written for upstream, but this fork follows the same
 discipline by standing convention).
 
 ## K-pool layout cost under speculative decode (cherry-picks, added 2026-12-02)
+
+Both cherry-picks are upstream since the 2026-12-04 sync; the fork keeps only the `seq_rm` refusal and the extended
+tests below.
 
 On gabesrv10, Qwen3.8-Flash-Next (qwen4exp) with speculative decode left the GPU idle 43% of the time: each rejected draft
 is a sequence edit, and `kpool_layout_update` rebuilt the whole k-pool layout, a cost linear in context. Measurement:
@@ -142,6 +150,59 @@ build that always rebuilds). Perplexity and speculative parity match. Fleet spec
 at 140K 15.1% to 4.6% (the bench did not reproduce the 43% production idle). Save/restore text differs from live text in
 the deployed build too. The 2 active slot throughput gate failed as written, but the control build also varies run to run.
 Numbers: home-infrastructure `TRACK-vulkan-amd-stats.md`.
+
+## Upstream sync 2026-12-04 (merged upstream `c3e91d61a` = b12994, added 2026-12-04)
+
+Branch `upstream-sync-2026-12`: `git merge upstream/master` into `fleet-patches` @ `4a0b1606f` (720 upstream commits
+since `202c1a229`; merge commit, no rebase). Rollback anchor: tag `pre-merge-2026-12-04`. Brings #33626 (qwen4),
+#31669 (GDN replay instead of rollback), #28841 (recurrent states read in place), #29307 (token aware chat parsing),
+#32154 (server slot scheduler), #31323, #30190.
+
+**Conflicts (22 files, resolved against upstream's new structure):**
+- `ggml.h`, `ggml.c`, `ggml-rpc.h`: `GGML_OP_SSM_CONV_SPLIT` stays last, `GGML_OP_COUNT` 102, RPC protocol major 11
+  (upstream), patch 1 (fork). `include/llama.h`: upstream pruned the deprecated declarations.
+- `ggml-rpc.cpp`: fork multi-client server on upstream's request checks (`rpc_check_*`) and typed helpers. Also fixes a
+  fork bug: `comm_init` read a per-device backend that was still null before the first compute (always with
+  `--serialize-compute`).
+- `ggml-vulkan.cpp`: upstream's narrow-N tiles (#31990) moved into the fork's occupancy tile selector.
+- `llama-mmap.cpp`, `llama-model.cpp`: both sides kept.
+- `delta-net-base.cpp`, `qwen4exp.cpp`: upstream removed the non-fused GDN and replaced rollback snapshots by replay for
+  these models, so the fork's per-slot snapshot loops are dropped. With `rs_replay` the upstream path is used as is;
+  without it the fork's `ggml_ssm_conv_split` path stays (`build_state_conv` picks the op). `zonos3` ported.
+- `gpt-oss.cpp`, `k2-horizon.cpp`, `qwen3-coder.cpp`: fork behaviours on upstream's token parsers. Qwen4's compact
+  think block is upstream's; the reasoning still ends only at a real `<tool_call>\n<function=` opener.
+- `server-task.*`, `server-context.cpp`: upstream moved the prompt cache and slot selection to `server-slot-sched.*`.
+  The disk spill hooks (`on_evict`, `lcp_best`, now lora aware, `keeps_enough`) moved with it; the disk lookup and
+  `prompt_cache_save` now run from `update_prompt_cache` and `cache_idle_slots`. Upstream already returns a busy slot
+  untouched.
+- Tests: both sides kept; the k-pool rollback check is the fork's superset of upstream's.
+
+**Fork patches the merge broke without a conflict, fixed on top of the merge:**
+- Conv split + #28841: `build_rs` now returns a view of the cache row, and the split path stores the new tail into that
+  row before the conv reads the history. Wrong logits after every ubatch of `qwen35`, `qwen35moe`, `qwen3next`,
+  `qwen4exp`, `clover-moe`, `zonos3` without `rs_replay` (no speculative decoding). The split path now gathers a copy.
+  New `check_split_decode` in `test-llama-archs` fails without the fix. Note: ctest only runs `--kpool` and the model
+  generators; run `build/bin/test-llama-archs -b CPU` on every sync.
+- `tool_choice:"none"` drop/cut/ban did nothing for parsers that now have a scanning grammar (see that section).
+
+**Behaviour changes to know:**
+- With speculative decoding (`n_rs_seq > 0`) these models use upstream's replay path, which materializes the conv input:
+  the `SSM_CONV_SPLIT` gain only applies without it. Not measured, not extended into the replay path.
+- `LLAMA_STATE_SEQ_VERSION` stays 4, but with `rs_replay` the recurrent state layout differs from the deployed build
+  (row sizes, `rs_pend`, pending rows). Read from code, not tested: slot files of the old build will not restore and the
+  version gate does not keep mixed nodes apart. Flush `slotSavePath` on rollout and rollback (runbook section 6).
+
+**Qwen4 (qwen4exp):** the dense FFN path applies when the model has no experts at all (`n_expert` is model wide).
+`test-llama-archs` now runs qwen4exp both dense and MoE. Not run on a real Qwen4-35B-A3B GGUF (none on the host).
+
+**New upstream workflows (keep disabled):** `ci-self-hosted-hrx.yml`, `ui-chat-publish.yml`, `ui-lib-publish.yml`,
+`ui-storybook.yml`. home-infrastructure's image `HF_UI_VERSION=b12274` should become `b12994` with the bump.
+
+**Checks (CPU, no GPU; build with Vulkan and RPC on, UI off):** ctest without the model tests 80/82 (the two failures
+are Python tests that need `torch`); `test-llama-archs -b CPU` all 163 architectures; server pytest without the slow
+tests 694 passed, 8 skipped, 2 failed (`test_no_ui`, `test_access_static_assets_without_api_key`: 404 because the UI
+was not built); home-infrastructure's `test-slot-state-version-pin.py` passes. **Not run:** anything on a GPU, a real
+Qwen4 model, and the comparison of `llama-server --help` with the chart's `extraArgs` (checklist item 5).
 
 ## Upstream sync 2026-11-10 (merged upstream `202c1a229`, added 2026-11-10)
 

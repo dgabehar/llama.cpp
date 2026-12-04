@@ -130,7 +130,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_conv_sta
     const int64_t n_seqs = ubatch.n_seqs;
     const int64_t dm1    = conv_kernel_size - 1;
 
-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+    // a gathered copy: the new tail is stored over the cache row before the conv reads the history
+    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs, nullptr, true);
     cb(conv_states, "conv_states", il);
 
     conv_states = ggml_reshape_3d(ctx0, conv_states, dm1, conv_channels, n_seqs);
