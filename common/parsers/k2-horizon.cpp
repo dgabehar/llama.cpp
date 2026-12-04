@@ -139,6 +139,12 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
         }
     }
 
+    // A tool call may start before the thought is closed, so its opener ends the reasoning budget too. Only the full opener: a bare section tag can be prose.
+    // The real closers stay first, the budget sampler forces them
+    if (lenient && uses_tools) {
+        data.thinking_end_tags.push_back(SECTION_START + "\n" + CALL_START);
+    }
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -226,7 +232,7 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
                 stops.insert(stops.end(), kimi_openers.begin(), kimi_openers.end());
                 return p.optional(p.choice({ opening + body(stops, closers | p.peek(*kimi_first)), opening + plain }));
             }
-            return p.optional(opening + p.ac(plain, close_tags));
+            return p.optional(opening + plain);
         };
 
         auto reasoning = extract_reasoning ? think_block(true) : p.eps();
@@ -252,7 +258,7 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
                 tool_choice = p.standard_json_tools(CALL_START, CALL_END, inputs.tools, false, true);
             } else {
                 auto arg_close  = p.tool_arg_close(p.literal(ARG_VAL_END));
-                auto arg_string = p.rule("xml-arg-string", p.ac(p.tool_arg_string_value(p.until(ARG_VAL_END)) + arg_close, ARG_VAL_END));
+                auto arg_string = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until(ARG_VAL_END)), arg_close));
 
                 // The models leave out <ifm|arg_type> even when asked for xml_typed
                 auto arg_type = call_format == "xml_typed" ? p.optional(ARG_TYPE + p.until(ARG_TYPE_END) + ARG_TYPE_END + p.space()) : p.eps();
