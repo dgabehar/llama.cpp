@@ -185,6 +185,15 @@ since `202c1a229`; merge commit, no rebase). Rollback anchor: tag `pre-merge-202
   generators; run `build/bin/test-llama-archs -b CPU` on every sync.
 - `tool_choice:"none"` drop/cut/ban did nothing for parsers that now have a scanning grammar (see that section).
 
+**Only in the merge commit (`64100edd4`), so not in the patch mirror:** the `comm_init` fix in `ggml-rpc.cpp` (above)
+and `common_peg_arena::trigger_starts()` with its use in `common_chat_session`. Re-check both on the next sync.
+
+**Cherry-pick on top: upstream PR #33710** (`dd9dcae6f`, open upstream at the time). Since #31028 `qwen4exp` builds the
+hc_post weights as `2*sigmoid(inject)`, so Vulkan's `HC_POST_GATE` fusion no longer matched; the PR adds the
+`SIGMOID -> SCALE -> DSV4_HC_POST` pattern and `test-backend-ops` cases. The author measured decode +3.1% (d0) and
++1.2% (d8192) on an R9700 over Thunderbolt. Built here; not run on a GPU and not measured on the fleet. Drop it when
+upstream merges it.
+
 **Behaviour changes to know:**
 - With speculative decoding (`n_rs_seq > 0`) these models use upstream's replay path, which materializes the conv input:
   the `SSM_CONV_SPLIT` gain only applies without it. Not measured, not extended into the replay path.
@@ -193,7 +202,8 @@ since `202c1a229`; merge commit, no rebase). Rollback anchor: tag `pre-merge-202
   version gate does not keep mixed nodes apart. Flush `slotSavePath` on rollout and rollback (runbook section 6).
 
 **Qwen4 (qwen4exp):** the dense FFN path applies when the model has no experts at all (`n_expert` is model wide).
-`test-llama-archs` now runs qwen4exp both dense and MoE. Not run on a real Qwen4-35B-A3B GGUF (none on the host).
+The Qwen4-35B-A3B GGUFs are MoE (256 experts, all 41 blocks), so they take the MoE path. `test-llama-archs` now runs
+qwen4exp both dense and MoE. No Qwen4 GGUF was loaded in these checks.
 
 **New upstream workflows (keep disabled):** `ci-self-hosted-hrx.yml`, `ui-chat-publish.yml`, `ui-lib-publish.yml`,
 `ui-storybook.yml`. home-infrastructure's image `HF_UI_VERSION=b12274` should become `b12994` with the bump.
@@ -201,8 +211,12 @@ since `202c1a229`; merge commit, no rebase). Rollback anchor: tag `pre-merge-202
 **Checks (CPU, no GPU; build with Vulkan and RPC on, UI off):** ctest without the model tests 80/82 (the two failures
 are Python tests that need `torch`); `test-llama-archs -b CPU` all 163 architectures; server pytest without the slow
 tests 694 passed, 8 skipped, 2 failed (`test_no_ui`, `test_access_static_assets_without_api_key`: 404 because the UI
-was not built); home-infrastructure's `test-slot-state-version-pin.py` passes. **Not run:** anything on a GPU, a real
-Qwen4 model, and the comparison of `llama-server --help` with the chart's `extraArgs` (checklist item 5).
+was not built); home-infrastructure's `test-slot-state-version-pin.py` passes. Rerun after the #33710 cherry-pick: the
+build (Vulkan backend and `test-backend-ops` included) is clean; ctest without the model tests 79/82, where
+`test-rpc-client-timeout` hit `bind: Address already in use` on its stub port and passed on rerun; `test-chat` and
+`test-llama-archs --kpool` pass; `test-llama-archs -b CPU` all 163. Server pytest was not rerun. **Not run:** anything
+on a GPU, a real Qwen4 model, and the comparison of `llama-server --help` with the chart's `extraArgs` (checklist
+item 5).
 
 ## Upstream sync 2026-11-10 (merged upstream `202c1a229`, added 2026-11-10)
 

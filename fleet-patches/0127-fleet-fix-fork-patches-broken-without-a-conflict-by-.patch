@@ -1,0 +1,287 @@
+From a48836a5af544fbd3afd701c0d0fd079cbb05f3f Mon Sep 17 00:00:00 2001
+From: dgabehar <dgabehar@gmail.com>
+Date: Fri, 4 Dec 2026 14:04:56 -0600
+Subject: [PATCH] fleet: fix fork patches broken without a conflict by the
+ b12994 sync
+
+The conv split path stored the new tail into the cache row before reading the
+history, because recurrent states are now read in place; gather a copy.
+tool_choice none applies to the new scanning grammars, including muse-glimmer.
+Add a split-decode check to test-llama-archs and document the sync in FLEET.md.
+
+Assisted-by: Claude Sonnet
+Claude-Session: https://claude.ai/code/session_017sSZuTw3riZuB2qWEbHPJf
+---
+ FLEET.md                        | 65 ++++++++++++++++++++++++++++++++-
+ common/chat.cpp                 |  3 +-
+ common/parsers/muse-glimmer.cpp |  4 ++
+ src/models/delta-net-base.cpp   |  3 +-
+ src/models/qwen4exp.cpp         |  3 +-
+ tests/test-chat.cpp             |  7 +++-
+ tests/test-llama-archs.cpp      | 41 ++++++++++++++++++++-
+ 7 files changed, 118 insertions(+), 8 deletions(-)
+
+diff --git a/FLEET.md b/FLEET.md
+index 11802292b..f7495720f 100644
+--- a/FLEET.md
++++ b/FLEET.md
+@@ -21,7 +21,7 @@ below). The old `.github/workflows/sync-with-upstream.yml` (weekly rebase + forc
+ `sync-fleet-patches.yml` was removed on 2026-10-08 (mirror patch 0090) -- a rebase + force-push would
+ clobber the merge history. `fleet-patches/regenerate.sh` needs `BASE=<last merged upstream sha>
+ TIP=origin/fleet-patches EXCLUDE=<old pre-landing tip>` on this branch (see the script header):
+-`BASE=202c1a229f5a83d1c9d758ed0f2d43760fa4bab0` (BASE = the upstream commit last merged; 2026-11-10 sync). The 2026-11-04 and 2026-11-10 mirrors (345 and 347 patches) were generated *without* `EXCLUDE`; with `EXCLUDE=38773736370e66abffbdb1af4805612055e87953` the old pre-landing lineage is left out and the mirror shrinks to ~120 patches.
++`BASE=c3e91d61a262592ee475a3f8fd4c48253a0e4432` (BASE = the upstream commit last merged; 2026-12-04 sync). The 2026-11-04 and 2026-11-10 mirrors (345 and 347 patches) were generated *without* `EXCLUDE`; with `EXCLUDE=38773736370e66abffbdb1af4805612055e87953` the old pre-landing lineage is left out and the mirror shrinks to ~120 patches.
+ 
+ ## K2 fixes after the adoption (added 2026-10-08)
+ 
+@@ -73,7 +73,12 @@ kept, so harmony's `^\s+to$` never cuts prose). K2-Horizon has no opt-out any mo
+ cuts its Kimi-form openers (`common_chat_params::extra_call_openers`, no grammar trigger).
+ 
+ Still content-only under none (opener is ordinary text, so a call is returned as content, as before): command-r-plus
+-(`Action:`), firefunction-v2 (`functools`), functionary v3.2 (`>>>`). None is in the fleet.
++(`Action:`), firefunction-v2 (`functools`), functionary v3.2 (`>>>`), Llama 3.2 (a bare JSON object, upstream #32497
++test cases). None is in the fleet.
++
++Since upstream #29307 (2026-12-04 sync) several parsers build a scanning grammar with no `grammar_triggers`. The
++session then takes the openers from the trigger rule starts (`common_peg_arena::trigger_starts()`); muse-glimmer has no
++trigger rule and sets `extra_call_openers`.
+ 
+ Checks: `test-chat` runs every complete tool_choice auto case again under none and requires no call, no opener in
+ the content and the auto case's content (whitespace-trimmed; an unclosed reasoning may keep it as reasoning), runs every reply with no call under none against the template's own none parser (both streamed byte by
+@@ -108,6 +113,9 @@ discipline by standing convention).
+ 
+ ## K-pool layout cost under speculative decode (cherry-picks, added 2026-12-02)
+ 
++Both cherry-picks are upstream since the 2026-12-04 sync; the fork keeps only the `seq_rm` refusal and the extended
++tests below.
++
+ On gabesrv10, Qwen3.8-Flash-Next (qwen4exp) with speculative decode left the GPU idle 43% of the time: each rejected draft
+ is a sequence edit, and `kpool_layout_update` rebuilt the whole k-pool layout, a cost linear in context. Measurement:
+ home-infrastructure `docs/work-in-progress/Vulkan-AMD-Optimization/TRACK-vulkan-amd-stats.md`.
+@@ -143,6 +151,59 @@ at 140K 15.1% to 4.6% (the bench did not reproduce the 43% production idle). Sav
+ the deployed build too. The 2 active slot throughput gate failed as written, but the control build also varies run to run.
+ Numbers: home-infrastructure `TRACK-vulkan-amd-stats.md`.
+ 
++## Upstream sync 2026-12-04 (merged upstream `c3e91d61a` = b12994, added 2026-12-04)
++
++Branch `upstream-sync-2026-12`: `git merge upstream/master` into `fleet-patches` @ `4a0b1606f` (720 upstream commits
++since `202c1a229`; merge commit, no rebase). Rollback anchor: tag `pre-merge-2026-12-04`. Brings #33626 (qwen4),
++#31669 (GDN replay instead of rollback), #28841 (recurrent states read in place), #29307 (token aware chat parsing),
++#32154 (server slot scheduler), #31323, #30190.
++
++**Conflicts (22 files, resolved against upstream's new structure):**
++- `ggml.h`, `ggml.c`, `ggml-rpc.h`: `GGML_OP_SSM_CONV_SPLIT` stays last, `GGML_OP_COUNT` 102, RPC protocol major 11
++  (upstream), patch 1 (fork). `include/llama.h`: upstream pruned the deprecated declarations.
++- `ggml-rpc.cpp`: fork multi-client server on upstream's request checks (`rpc_check_*`) and typed helpers. Also fixes a
++  fork bug: `comm_init` read a per-device backend that was still null before the first compute (always with
++  `--serialize-compute`).
++- `ggml-vulkan.cpp`: upstream's narrow-N tiles (#31990) moved into the fork's occupancy tile selector.
++- `llama-mmap.cpp`, `llama-model.cpp`: both sides kept.
++- `delta-net-base.cpp`, `qwen4exp.cpp`: upstream removed the non-fused GDN and replaced rollback snapshots by replay for
++  these models, so the fork's per-slot snapshot loops are dropped. With `rs_replay` the upstream path is used as is;
++  without it the fork's `ggml_ssm_conv_split` path stays (`build_state_conv` picks the op). `zonos3` ported.
++- `gpt-oss.cpp`, `k2-horizon.cpp`, `qwen3-coder.cpp`: fork behaviours on upstream's token parsers. Qwen4's compact
++  think block is upstream's; the reasoning still ends only at a real `<tool_call>\n<function=` opener.
++- `server-task.*`, `server-context.cpp`: upstream moved the prompt cache and slot selection to `server-slot-sched.*`.
++  The disk spill hooks (`on_evict`, `lcp_best`, now lora aware, `keeps_enough`) moved with it; the disk lookup and
++  `prompt_cache_save` now run from `update_prompt_cache` and `cache_idle_slots`. Upstream already returns a busy slot
++  untouched.
++- Tests: both sides kept; the k-pool rollback check is the fork's superset of upstream's.
++
++**Fork patches the merge broke without a conflict, fixed on top of the merge:**
++- Conv split + #28841: `build_rs` now returns a view of the cache row, and the split path stores the new tail into that
++  row before the conv reads the history. Wrong logits after every ubatch of `qwen35`, `qwen35moe`, `qwen3next`,
++  `qwen4exp`, `clover-moe`, `zonos3` without `rs_replay` (no speculative decoding). The split path now gathers a copy.
++  New `check_split_decode` in `test-llama-archs` fails without the fix. Note: ctest only runs `--kpool` and the model
++  generators; run `build/bin/test-llama-archs -b CPU` on every sync.
++- `tool_choice:"none"` drop/cut/ban did nothing for parsers that now have a scanning grammar (see that section).
++
++**Behaviour changes to know:**
++- With speculative decoding (`n_rs_seq > 0`) these models use upstream's replay path, which materializes the conv input:
++  the `SSM_CONV_SPLIT` gain only applies without it. Not measured, not extended into the replay path.
++- `LLAMA_STATE_SEQ_VERSION` stays 4, but with `rs_replay` the recurrent state layout differs from the deployed build
++  (row sizes, `rs_pend`, pending rows). Read from code, not tested: slot files of the old build will not restore and the
++  version gate does not keep mixed nodes apart. Flush `slotSavePath` on rollout and rollback (runbook section 6).
++
++**Qwen4 (qwen4exp):** the dense FFN path applies when the model has no experts at all (`n_expert` is model wide).
++`test-llama-archs` now runs qwen4exp both dense and MoE. Not run on a real Qwen4-35B-A3B GGUF (none on the host).
++
++**New upstream workflows (keep disabled):** `ci-self-hosted-hrx.yml`, `ui-chat-publish.yml`, `ui-lib-publish.yml`,
++`ui-storybook.yml`. home-infrastructure's image `HF_UI_VERSION=b12274` should become `b12994` with the bump.
++
++**Checks (CPU, no GPU; build with Vulkan and RPC on, UI off):** ctest without the model tests 80/82 (the two failures
++are Python tests that need `torch`); `test-llama-archs -b CPU` all 163 architectures; server pytest without the slow
++tests 694 passed, 8 skipped, 2 failed (`test_no_ui`, `test_access_static_assets_without_api_key`: 404 because the UI
++was not built); home-infrastructure's `test-slot-state-version-pin.py` passes. **Not run:** anything on a GPU, a real
++Qwen4 model, and the comparison of `llama-server --help` with the chart's `extraArgs` (checklist item 5).
++
+ ## Upstream sync 2026-11-10 (merged upstream `202c1a229`, added 2026-11-10)
+ 
+ Branch `upstream-sync-2026-11-10` (worktree `.worktrees/2026-11-10-d5271ec7-upstream-sync`): `git merge upstream/master`
+diff --git a/common/chat.cpp b/common/chat.cpp
+index c3e03a1b5..9090969c7 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -2201,7 +2201,8 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
+                 as_auto->grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, start });
+             }
+         }
+-        if (as_auto && as_auto->generation_prompt == applied.generation_prompt && !as_auto->grammar_triggers.empty()) {
++        if (as_auto && as_auto->generation_prompt == applied.generation_prompt &&
++            (!as_auto->grammar_triggers.empty() || !as_auto->extra_call_openers.empty())) {
+             bool tag_like          = true;
+             bool patterns_anchored = false;
+             for (const auto & trigger : as_auto->grammar_triggers) {
+diff --git a/common/parsers/muse-glimmer.cpp b/common/parsers/muse-glimmer.cpp
+index a1ee40f49..3b5594cb2 100644
+--- a/common/parsers/muse-glimmer.cpp
++++ b/common/parsers/muse-glimmer.cpp
+@@ -23,6 +23,10 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+         "</atem:invoke>", "</atem:function_calls>",
+     };
+ 
++    // the grammar is not lazy and has no trigger rule: this is what a call under tool_choice none is cut at
++    // the message token is part of it, an answer may show the markup as text
++    data.extra_call_openers = { "<|message|><atem:function_calls>" };
++
+     data.message_delimiters = {
+         { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
+         { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 4a5afa768..1c728fec1 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -130,7 +130,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_conv_sta
+     const int64_t n_seqs = ubatch.n_seqs;
+     const int64_t dm1    = conv_kernel_size - 1;
+ 
+-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
++    // a gathered copy: the new tail is stored over the cache row before the conv reads the history
++    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs, nullptr, true);
+     cb(conv_states, "conv_states", il);
+ 
+     conv_states = ggml_reshape_3d(ctx0, conv_states, dm1, conv_channels, n_seqs);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 37d2030b2..77e8adb21 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1410,7 +1410,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_conv_
+ 
+     auto it = rs_rows.find(conv_states_all);
+     if (it == rs_rows.end()) {
+-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
++        // a gathered copy: the new tail is stored over the cache row before the conv reads the history
++        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs, nullptr, true)).first;
+     }
+     ggml_tensor * rows = it->second;
+ 
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index 88cd663bf..a732740ef 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -1813,6 +1813,7 @@ class peg_test_builder {
+         none.params.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+         none.expect_rules.clear();
+         none.expect_reconstruction = false;
++        none.expect_grammar        = false;
+         if (none.params.messages.empty()) {
+             none.params.messages = { message_user };
+         }
+@@ -7635,10 +7636,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+     {
+         auto tst = peg_tester("models/templates/swiss-ai-Apertus-v1.5.jinja", detailed_debug);
+ 
+-        tst.test(R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
++        // fork: under tool_choice none a call is dropped, not returned as content
++        tst.test(R"(Sure.<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
+             .tools({ special_function_tool })
+             .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+-            .expect_content(R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
++            .expect_content("Sure.")
+             .run();
+ 
+         tst.test(R"(<|inner_prefix|>Explain <|tools_prefix|> literally.<|inner_suffix|>Done.)")
+@@ -11487,6 +11489,7 @@ int main(int argc, char ** argv) {
+             "models/templates/CohereForAI-c4ai-command-r-plus-tool_use.jinja",
+             "models/templates/fireworks-ai-llama-3-firefunction-v2.jinja",
+             "models/templates/meetkai-functionary-medium-v3.2.jinja",
++            "models/templates/meta-llama-Llama-3.2-3B-Instruct.jinja", // a bare JSON object
+         };
+         if (g_none_keeps_content != expected_content_only) {
+             for (const auto & path : g_none_keeps_content) {
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index ce0981917..50180a805 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -1218,6 +1218,33 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
+     return worst;
+ }
+ 
++// a decode split into small ubatches must give the logits of a single one: the conv history goes through the cache
++static double check_split_decode(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
++    llama_context_params ctx_params = llama_context_default_params();
++    ctx_params.n_ctx           = 0;
++    ctx_params.n_threads       = 4;
++    ctx_params.n_threads_batch = 4;
++    ctx_params.n_ubatch        = 7;
++
++    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
++    if (!lctx) {
++        throw std::runtime_error("failed to create llama context");
++    }
++
++    common_batch batch(lctx.get());
++    for (uint32_t pos = 0; pos < tokens.size(); pos++) {
++        batch.add(tokens[pos], pos, 0, true);
++    }
++    decode_batch(lctx.get(), batch);
++
++    double worst = 0.0;
++    for (uint32_t pos = 0; pos < tokens.size(); pos++) {
++        worst = std::max(worst, nmse_ith(lctx.get(), pos, logits_ref, pos));
++    }
++
++    return worst;
++}
++
+ // edits that leave later cells in place, in the middle of the sequence and at or before its first position
+ // the reference is a restore of the edited state into a new context, which groups the whole sequence again
+ static double check_kpool_edits(llama_model * model, const std::vector<llama_token> & tokens) {
+@@ -1450,7 +1477,6 @@ static bool moe_mandatory(const llm_arch arch) {
+         case LLM_ARCH_CLEF_OMNI:
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_CLOVER_MOE:
+-        case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_PHIMOE:
+         case LLM_ARCH_DBRX:
+         case LLM_ARCH_OLMOE:
+@@ -1520,6 +1546,7 @@ static bool moe_implemented(const llm_arch arch) {
+     switch (arch) {
+         case LLM_ARCH_LLAMA:
+         case LLM_ARCH_GEMMA4:
++        case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_REFACT:
+         case LLM_ARCH_MINICPM:
+         case LLM_ARCH_GRANITE:
+@@ -1876,6 +1903,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+                             test_ok = false;
+                         }
+ 
++                        // the delta-net models read the conv history and the new tokens as two tensors
++                        if ((arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT ||
++                             arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_CLOVER_MOE) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
++                            const double nmse_split = check_split_decode(model_and_ctx_dev.first.get(), tokens, logits_dev);
++                            if (!(nmse_split <= 1e-4)) {
++                                if (test_ok) {
++                                    status_nmse = "\033[1;31mFAIL\033[0m (split)";
++                                }
++                                test_ok = false;
++                            }
++                        }
++
+                         // the k-pool layout is updated in place when drafts are rejected
+                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
+                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+-- 
+2.43.0
+
