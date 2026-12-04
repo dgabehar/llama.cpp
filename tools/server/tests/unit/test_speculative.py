@@ -6,7 +6,7 @@ from utils import *
 
 server = ServerPreset.stories15m_moe()
 
-MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
+MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org-dev/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
 
 def create_server():
     global server
@@ -345,3 +345,21 @@ def test_grammar_spec_checkpoint_restore_hybrid(tmp_path, monkeypatch):
     assert n_draft > 0
     assert n_acc < n_draft
     assert n_restore >= 4, f"only {n_restore} checkpoint restores, the replay path was barely exercised"
+
+
+def test_mtp_draft_matches_target():
+    # greedy tokens are identical with and without the MTP head of small-test, and the draft is actually used
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    req = {"prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n", "n_predict": 48, "temperature": 0.0, "top_k": 1, "return_tokens": True}
+    res = server.make_request("POST", "/completion", data=req)
+    assert res.status_code == 200
+    tokens_no_draft = res.body["tokens"]
+    server.stop()
+    server.spec_type = "draft-mtp"
+    server.start()
+    res = server.make_request("POST", "/completion", data=req)
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    assert res.body["tokens"] == tokens_no_draft

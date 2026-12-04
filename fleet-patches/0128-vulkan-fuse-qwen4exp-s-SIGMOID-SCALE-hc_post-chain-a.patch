@@ -1,0 +1,196 @@
+From dd9dcae6f291b38ee95e7bd58bb9514f9d2baa38 Mon Sep 17 00:00:00 2001
+From: anothergasteizone <5488002+anothergasteizone@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 17:01:13 +0100
+Subject: [PATCH] vulkan : fuse qwen4exp's SIGMOID -> SCALE -> hc_post chain
+ again
+
+Since #31028 qwen4exp builds the hc_post weights as 2*sigmoid(inject),
+with the 1/hc scale moved into the inject matmul. The existing
+HC_POST_GATE pattern expects SCALE -> UNARY -> SCALE -> DSV4_HC_POST,
+so it no longer matched and the three ops ran as separate dispatches.
+
+Add a SIGMOID -> SCALE -> DSV4_HC_POST pattern that reuses the hc_post
+gate path with an input scale of 1, keep it together in graph_optimize,
+and add test-backend-ops cases for the new chain.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+(cherry picked from commit 653ee6f29e260d8df7db8444d1ab8895bc65deb4)
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  8 +++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 37 ++++++++++++++++++++++--
+ tests/test-backend-ops.cpp               | 17 +++++++----
+ 3 files changed, 54 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 0039dd33b..0f66f68dd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -614,6 +614,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
+     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+ };
+ 
++// scale_out*sigmoid(x) as the hc_post weights (qwen4exp graph without the 1/hc input scale)
++static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++
++static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_edges {
++    { 1, 0, 0 }, // scale->src[0]   == sigmoid
++    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
+     { 1, 0, 0 }, // reshape->src[0]  == softmax
+     { 2, 0, 0 }, // argsort->src[0]  == softmax
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index a35e95cbc..4c9aaf21d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8581,8 +8581,9 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+ 
+     const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,        true);
+     const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, residual, true);
+-    // with a fused gate, post is scale(sigmoid(scale(p_src))) and the shader applies it to p_src
++    // with a fused gate, post is scale(sigmoid(scale(p_src))) and the shader applies it to p_src; if gate_scale_in is the sigmoid, the input scale is 1
+     const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post;
++    const float scale_in = gate_scale_in && gate_scale_in->op == GGML_OP_SCALE ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
+     const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, p_src,    true);
+     const vk_subbuffer c_buf = comb ? ggml_vk_tensor_subbuffer(ctx, comb, true) : x_buf;
+     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,      true);
+@@ -8596,7 +8597,7 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+         ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst,  1), ggml_vk_nb_elem(dst,  2),
+         0, 0, 0, 0, 0,
+         gate_scale_in ? 1u : 0u,
+-        gate_scale_in ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
++        scale_in,
+         gate_scale_in ? ggml_get_op_params_f32(post, 0) : 1.0f,
+     };
+     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
+@@ -14700,6 +14701,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
+             break;
+         }
++        if (ctx->fused_hc_post_gate) {
++            // sigmoid -> scale -> hc_post: the shader computes the post weights from the sigmoid's input
++            ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++            ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], cgraph->nodes[node_idx + 1], hc_post->src[3], hc_post, node);
++            break;
++        }
+         if (ctx->num_additional_fused_ops) {
+             ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
+             break;
+@@ -15765,6 +15772,17 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
+            ggml_are_same_shape(scale_in->src[0], scale_out);
+ }
+ 
++static bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
++    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
++
++    // the shader folds sigmoid -> scale; a bias on the scale is not handled
++    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
++           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
++           sigmoid->src[0]->type == GGML_TYPE_F32 &&
++           ggml_are_same_shape(sigmoid->src[0], scale_out);
++}
++
+ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
+         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
+@@ -16744,6 +16762,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = true;
+                 fusion_string = "HC_POST_GATE";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_sigmoid_gate_pattern, { i + 2 }) &&
++                       ggml_check_edges(cgraph, i, hc_post_sigmoid_gate_edges) &&
++                       ggml_vk_can_fuse_hc_post_sigmoid_gate(cgraph, i)) {
++                ctx->num_additional_fused_ops = hc_post_sigmoid_gate_pattern.size() - 1;
++                ctx->fused_hc_post_gate = true;
++                fusion_string = "HC_POST_SIGMOID_GATE";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
+                 ctx->num_additional_fused_ops = 3;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
+@@ -17193,6 +17218,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(hc_post_gate_pattern);
+             continue;
+         }
++        if (match_pattern(hc_post_sigmoid_gate_pattern, first_unused)) {
++            add_pattern_alloc_deps(hc_post_sigmoid_gate_pattern, first_unused + (int) hc_post_sigmoid_gate_pattern.size() - 1);
++            keep_pattern(hc_post_sigmoid_gate_pattern);
++            continue;
++        }
+ 
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+@@ -17233,7 +17263,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+-                match_pattern(hc_post_gate_pattern, j)) {
++                match_pattern(hc_post_gate_pattern, j) ||
++                match_pattern(hc_post_sigmoid_gate_pattern, j)) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 38424e58e..7a105a2f4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5371,6 +5371,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+     const int64_t n_tokens;
+     const bool    identity;
+     const bool    gated;
++    const bool    gate_prescaled;
+ 
+     std::string op_desc(ggml_tensor * t) override {
+         GGML_UNUSED(t);
+@@ -5378,14 +5379,14 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+     }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR4(n_embd, n_tokens, identity, gated);
++        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, gate_prescaled);
+     }
+ 
+-    // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
++    // gated: post = 2*sigmoid(post/hc) if gate_prescaled, else post = 2*sigmoid(post) as qwen4exp builds it now, so backends can fuse the chain
+     bool run_whole_graph() override { return gated; }
+ 
+-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false)
+-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated) {}
++    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true)
++        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+@@ -5398,7 +5399,8 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+         ggml_set_name(post, "post");
+ 
+         if (gated) {
+-            post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
++            ggml_tensor * gate_in = gate_prescaled ? ggml_scale(ctx, post, 1.0f / (float) hc) : post;
++            post = ggml_scale(ctx, ggml_sigmoid(ctx, gate_in), 2.0f);
+         }
+ 
+         ggml_tensor * comb = nullptr;
+@@ -12600,6 +12602,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
+     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
+     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
++    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false));   // sigmoid -> scale gate chain
++    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, false));
++    test_cases.emplace_back(new test_dsv4_hc_post(2048, 21, true, true, false)); // Qwen4-35B-A3B prompt
++    test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true, false));  // Qwen4-35B-A3B decode
+     for (int64_t n_embd : {96, 256}) {
+         for (int64_t n_tokens : {1, 64}) {
+             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
+@@ -16197,6 +16203,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_dsv4_hc_post(4096, n_tokens));             // DeepSeek-V4-Flash
+         test_cases.emplace_back(new test_dsv4_hc_post(7168, n_tokens));             // DeepSeek-V4-Pro
+         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
++        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false)); // Qwen4-35B-A3B, sigmoid -> scale gate chain
+         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
+     }
+ 
+-- 
+2.43.0
+
