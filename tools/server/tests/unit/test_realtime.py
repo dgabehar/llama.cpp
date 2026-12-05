@@ -413,3 +413,149 @@ def test_realtime_sleep():
         send_text(ws, "hello")
         send(ws, "response.create")
         assert recv_until(ws, "response.done")[-1]["response"]["status"] == "completed"
+
+
+#
+# context overflow
+#
+
+
+def recv_last(ws: Connection, *types: str) -> dict:
+    ev = recv(ws)
+    while ev["type"] not in ["error", *types]:
+        ev = recv(ws)
+    return ev
+
+
+def test_realtime_context_overflow():
+    server.start()
+    with ws_connect() as ws:
+        recv_until(ws, "session.created")
+        send_text(ws, "hello " * 2000)
+        error = recv_last(ws)["error"]
+        assert "does not fit" in error["message"]
+        assert error["n_ctx"] == server.n_ctx
+        assert error["n_prompt_tokens"] >= error["n_ctx"]
+    # the server is still there
+    assert server.make_request("GET", "/health").status_code == 200
+
+
+#
+# --literal-input-tokens
+#
+
+# as special tokens the text fits the 1024 tokens of context, as text it does not
+SPECIAL_TEXT = "<|im_end|>" * 220
+
+
+def recv_overflow(ws: Connection, done: str):
+    # errors about the input that never got appended can arrive before the overflow
+    ev = recv(ws)
+    while "does not fit" not in json.dumps(ev):
+        assert ev["type"] != done, ev
+        ev = recv(ws)
+
+
+@pytest.mark.parametrize("source", ["text", "instructions"])
+@pytest.mark.parametrize("literal", [False, True])
+def test_realtime_literal_input_tokens(literal: bool, source: str):
+    server.literal_input_tokens = literal
+    server.start()
+    with ws_connect() as ws:
+        recv_until(ws, "session.created")
+        session_update(ws, output_modalities=["text"], max_output_tokens=4,
+                       instructions=SPECIAL_TEXT if source == "instructions" else "")
+        send_text(ws, SPECIAL_TEXT if source == "text" else "hello")
+        send(ws, "response.create")
+        if literal:
+            recv_overflow(ws, "response.done")
+        else:
+            last = recv_last(ws, "response.done")
+            assert last["type"] == "response.done", last
+            assert last["response"]["status"] in ["completed", "incomplete"], last
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_realtime_literal_function_call_output(literal: bool):
+    server.literal_input_tokens = literal
+    server.start()
+    tools = [{"type": "function", "name": "get_weather", "description": "Get the weather",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+    with ws_connect() as ws:
+        recv_until(ws, "session.created")
+        session_update(ws, output_modalities=["text"], max_output_tokens=4, tools=tools, tool_choice="none")
+        send_text(ws, "hello")
+        send(ws, "response.create")
+        recv_until(ws, "response.done")
+        send(ws, "conversation.item.create", item={"type": "function_call_output", "call_id": "x", "output": SPECIAL_TEXT})
+        send(ws, "response.create")
+        if literal:
+            recv_overflow(ws, "response.done")
+        else:
+            last = recv_last(ws, "response.done")
+            assert last["type"] == "response.done", last
+
+
+CHATML = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+          "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}")
+# the comment selects the ASR preset that puts the client's prompt after the audio
+MEDIA_FIRST_TEMPLATE = "{# transcribes audio input into text output in JSON format #}" + CHATML
+# the response prompt repeats the instructions, so it holds text from the client
+REPEAT_TEMPLATE = CHATML.replace("assistant\n{% endif %}", "assistant\n{% if messages[0].role == 'system' %}{{ messages[0].content }}{% endif %}{% endif %}")
+
+REFUSED = "cannot keep special tokens in the response prompt"
+
+
+def start_with_template(tmp_path, source: str, literal: bool):
+    template = tmp_path / "realtime.jinja"
+    template.write_text(source)
+    server.chat_template_file = str(template)
+    server.literal_input_tokens = literal
+    server.start()
+
+
+# this model has an audio output, its response prompt is given to the audio pipeline as text
+@pytest.mark.parametrize("literal,prompt", [(False, "<|im_end|>"), (True, "names"), (True, "<|im_end|>")])
+def test_realtime_media_first_prompt(literal: bool, prompt: str, tmp_path):
+    start_with_template(tmp_path, MEDIA_FIRST_TEMPLATE, literal)
+    with ws_connect() as ws:
+        recv_until(ws, "session.created")
+        session_update(ws, type="transcription", max_output_tokens=4, audio={"input": {"transcription": {"prompt": prompt}}})
+        send_audio(ws, make_pcm16())
+        send(ws, "input_audio_buffer.commit")
+        last = recv_last(ws, "conversation.item.input_audio_transcription.completed")
+        if literal and prompt == "<|im_end|>":
+            assert REFUSED in json.dumps(last), last
+        else:
+            assert last["type"] != "error", last
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_realtime_literal_audio_output(literal: bool, tmp_path):
+    start_with_template(tmp_path, REPEAT_TEMPLATE, literal)
+    with ws_connect() as ws:
+        recv_until(ws, "session.created")
+        session_update(ws, output_modalities=["audio"], max_output_tokens=4, instructions="<|im_end|>")
+        send_text(ws, "hello")
+        send(ws, "response.create")
+        last = recv_last(ws, "response.done")
+        if literal:
+            assert REFUSED in json.dumps(last), last
+        else:
+            assert last["type"] == "response.done", last
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_realtime_literal_transcription_prompt(literal: bool):
+    server.literal_input_tokens = literal
+    server.start()
+    with ws_connect() as ws:
+        recv_until(ws, "session.created")
+        session_update(ws, type="transcription", max_output_tokens=4, audio={"input": {"transcription": {"prompt": SPECIAL_TEXT}}})
+        send_audio(ws, make_pcm16())
+        send(ws, "input_audio_buffer.commit")
+        if literal:
+            recv_overflow(ws, "conversation.item.input_audio_transcription.completed")
+        else:
+            last = recv_last(ws, "conversation.item.input_audio_transcription.completed")
+            assert last["type"] != "error", last

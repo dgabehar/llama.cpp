@@ -298,6 +298,7 @@ struct common_chat_templates_inputs {
     std::string                           grammar;
     std::string                           json_schema;
     bool                                  add_generation_prompt  = true;
+    bool                                  literal_input_tokens   = false; // control tokens in the input stay text
     common_chat_continuation              continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
     bool                                  use_jinja              = true;
     // Parameters below only supported when use_jinja is true
@@ -330,6 +331,9 @@ struct common_chat_prompt {
     std::string str() const;
 
     void append(const std::string & text, bool is_input = false);
+
+    // bytes [pos, pos + n), each keeps its origin
+    common_chat_prompt substr(size_t pos, size_t n = std::string::npos) const;
 
     // replace the last occurrence of `from`, user input parts are skipped
     void replace_last(const std::string & from, const std::string & to);
@@ -442,6 +446,17 @@ const char *    common_chat_format_name(common_chat_format format);
 common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
 common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
 
+// false if the tokenizer cannot tokenize a prompt in parts, then input cannot be kept as text
+bool common_chat_vocab_supports_literal_input(const llama_vocab * vocab);
+
+// cut a prompt into segments, is_input marks the input parts that hold a special token: tokenize those as text
+// all other parts are joined as in prompt.str(), the result is empty if no input part holds a special token
+std::vector<common_chat_prompt_part> common_chat_literal_segments(const llama_vocab * vocab, const common_chat_prompt & prompt);
+
+// tokenize the result of common_chat_literal_segments(), add_special adds the BOS and EOS of the model
+// continues: the first segment has text before it
+std::vector<llama_token> common_chat_tokenize_segments(const llama_vocab * vocab, const std::vector<common_chat_prompt_part> & segments, bool add_special, bool continues = false);
+
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
@@ -489,6 +504,8 @@ class common_chat_session {
     const std::vector<llama_token> & suppressed_tokens() const { return suppressed; }
     // drop_calls: the openers the content and reasoning are cut at (exposed for tests)
     const std::vector<common_grammar_trigger> & call_openers_for_test() const { return call_openers; }
+    // the generation prompt with the tokens the parser reads (exposed for tests)
+    const common_chat_input & parser_prefill_for_test() const { return parser_params.generation_prompt; }
 
     const common_chat_msg & feed(const common_chat_input & chunk);
 
@@ -509,6 +526,7 @@ class common_chat_session {
     std::vector<std::string>            no_empty_reply_hold_;
     std::string                         no_empty_reply_open_;
     std::string                         generation_prompt_text;
+    std::vector<llama_token>            generation_tokens; // set if the generation prompt holds literal input
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
 
@@ -581,9 +599,11 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
 // prompt of the model's "tts" chat template for the text to speak, empty if the model has none
 // language and voice are optional, the template defines their defaults
 // g2p (optional): the letter-to-sound model of the template's tts_g2p(), e.g. mtmd_gen_audio_g2p()
+// parts (optional): gets the prompt split into template and input parts
 std::string common_chat_get_tts_prompt(const common_chat_templates * chat_templates, const std::string & text,
                                        const std::string & language = "", const std::string & voice = "",
-                                       const std::function<std::string(const std::string & word)> & g2p = nullptr);
+                                       const std::function<std::string(const std::string & word)> & g2p = nullptr,
+                                       common_chat_prompt * parts = nullptr);
 
 // system prompt line for the speech language and voice (e.g. LFM3-Audio), empty if not used
 std::string common_chat_get_speech_system_prompt(const common_chat_templates * chat_templates,

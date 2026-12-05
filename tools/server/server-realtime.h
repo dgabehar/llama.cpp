@@ -41,6 +41,7 @@ struct server_realtime_op {
     std::string             text;
     std::vector<float>      audio;
     server_control_response response;
+    llama_tokens            tokens; // tokens of text, if it holds input that stays text
 };
 
 // the conversation of a slot that holds a realtime session (SERVER_TASK_TYPE_REALTIME), it runs on the server thread
@@ -60,6 +61,7 @@ struct server_realtime_slot {
 
     std::string error;
     enum error_type error_type = ERROR_TYPE_SERVER;
+    int32_t n_needed = 0; // size of the conversation that did not fit, set with ERROR_TYPE_EXCEED_CONTEXT_SIZE
 
 private:
     llama_context *        ctx;

@@ -116,6 +116,7 @@ class ServerProcess:
     spec_synth_len: float | None = None
     spec_synth_rates: List[float] | None = None
     spec_grammar: bool = True
+    literal_input_tokens: bool = False
     no_ui: bool | None = None
     jinja: bool | None = None
     reasoning_format: Literal['deepseek', 'none', 'nothink'] | None = None
@@ -310,6 +311,8 @@ class ServerProcess:
             server_args.extend(("--reasoning", self.reasoning))
         if self.chat_template:
             server_args.extend(["--chat-template", self.chat_template])
+        if self.literal_input_tokens:
+            server_args.append("--literal-input-tokens")
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
         if self.json_schema:

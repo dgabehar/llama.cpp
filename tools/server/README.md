@@ -240,6 +240,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--models-memory-margin N` | for router server, MiB of device memory to keep free per device, unload LRU models until a new one fits (default: 0, 0 = disabled)<br/>(env: LLAMA_ARG_MODELS_MEMORY_MARGIN) |
 | `--models-autoload, --no-models-autoload` | for router server, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
 | `--jinja, --no-jinja` | whether to use jinja template engine for chat (default: enabled)<br/>(env: LLAMA_ARG_JINJA) |
+| `--literal-input-tokens, --no-literal-input-tokens` | tokenize control tokens written in chat messages and tools as plain text, so that only the chat template can create them (default: disabled)<br/>(env: LLAMA_ARG_LITERAL_INPUT_TOKENS) |
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
 | `-rea, --reasoning [on\|off\|auto]` | Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template))<br/>(env: LLAMA_ARG_REASONING) |
 | `--reasoning-effort LEVEL` | reasoning effort level given to the chat template: 'default' to keep the template default,<br/>or a level such as 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max' (default: default)<br/>(env: LLAMA_ARG_REASONING_EFFORT) |
@@ -349,6 +350,24 @@ services:
       LLAMA_ARG_ENDPOINT_METRICS: 1
       LLAMA_ARG_PORT: 8080
 ```
+
+### Literal input tokens
+
+With `--literal-input-tokens`, a control token written in a chat message, a tool definition or a tool result is tokenized as ordinary text, so only the chat template can create one. It applies to the chat endpoints (chat completions, responses, messages, token counting, transcriptions), to `/v1/realtime`, to `/v1/systemone` and to rerank with a `rerank` template. Requests with no control token in their input are tokenized as without the flag.
+
+Some request texts cannot be kept as text, a request with a control token in them is refused (400):
+- speech (`/tts`, `/v1/audio/speech`, also with `raw_prompt`): the input, `speaker_ref_text`, `lang` and the prompt of the `tts` template
+- `reasoning_budget_message` and `reasoning_budget_end_tags` of a chat request
+
+Limits:
+- Needs `--jinja`: the other template paths do not mark the input, the server does not start.
+- The server does not start with a tokenizer that cannot tokenize a text in parts (for example WordPiece, BPE with an `always` metaspace).
+- Raw prompts (`/completion`, `/v1/completions`, `/infill`, `/tokenize`, `/embeddings`) are not changed.
+- `/apply-template` returns a plain string, which does not say what came from the request. Sent to `/completion`, it is a raw prompt: the control tokens of the messages are parsed. Use the chat endpoints for untrusted input.
+- Only control and unknown tokens are covered. User-defined tokens (often `<think>` or `<tool_call>`) are still recognized in input, and so is a token that the template assembles from input and its own text.
+- A continued (prefilled) assistant message that the template changes before it is rendered is refused (400).
+- In a realtime session with a model that has an audio output, a response prompt that holds a control token from the client ends the session with an error. This includes a transcription prompt that goes after the audio.
+- A token that would span the border between template text and input is split. Tokenizers that strip spaces around special tokens (for example Phi-3) do not strip them across that border.
 
 ### Multimodal support
 

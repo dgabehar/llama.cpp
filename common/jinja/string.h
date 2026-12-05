@@ -57,6 +57,8 @@ struct string {
     void hash_update(hasher & hash) const noexcept;
     // bits set in ALL parts, 0 if there is no part
     uint32_t common_mark() const;
+    // bits set in ANY part, for text built from the string where the origin of each byte is lost
+    uint32_t any_mark() const;
     bool is_uppercase() const;
     bool is_lowercase() const;
 
@@ -64,6 +66,15 @@ struct string {
     void mark_input_based_on(const string & other);
 
     string & append(const string & other);
+
+    // bytes [pos, pos + n), each keeps its mark
+    string substr(size_t pos, size_t n = std::string::npos) const;
+
+    // the bytes at the given positions, each keeps its mark
+    string select(const std::vector<size_t> & positions) const;
+
+    // join the neighbour parts that have the same mark
+    void merge_parts();
 
     // in-place transformations
 

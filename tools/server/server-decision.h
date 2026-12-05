@@ -32,6 +32,7 @@ struct server_decision_question {
 
 struct server_decision_context {
     common_decision_type type = COMMON_DECISION_TYPE_NONE;
+    bool literal_input_tokens = false; // control tokens in the request stay text, init() resets it
 
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
@@ -169,7 +170,12 @@ private:
     std::vector<std::string> quoted_spellings; // texts of the special tokens, quoted in the input, longest first
     std::string              quoted_first;     // the first bytes of these texts
 
-    std::string render(
+    // run the template on inp, the parts that come from it are marked if literal_input_tokens
+    common_chat_prompt run_template(const json & inp) const;
+    // special tokens are parsed, except in the input parts of a literal prompt
+    llama_tokens tokenize(const common_chat_prompt & prompt) const;
+    server_tokens tokenize_mtmd(mtmd_context * mctx, const common_chat_prompt & prompt, const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt) const;
+    common_chat_prompt render(
             const json & state,
             const std::vector<server_decision_question> & questions,
             const server_decision_question & question,

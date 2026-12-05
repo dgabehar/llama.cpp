@@ -42,6 +42,7 @@ struct caps {
 caps caps_get(jinja::program & prog);
 
 void caps_apply_preserve_reasoning(jinja::context & ctx, bool enabled);
-void caps_apply_reasoning_effort(jinja::context & ctx, const std::string & effort);
+// mark: set on the effort if it comes from the input, see global_from_json()
+void caps_apply_reasoning_effort(jinja::context & ctx, const std::string & effort, uint32_t mark = 0);
 
 } // namespace jinja

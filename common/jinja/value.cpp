@@ -17,6 +17,7 @@
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <numeric>
 
 #define FILENAME "jinja-value"
 
@@ -266,6 +267,31 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
+// true if any string inside val comes from the input, val was already limited in depth by value_to_json()
+// tojson then marks its whole result: the JSON syntax is marked too, which only makes more text literal
+static bool value_has_input(const value & val) {
+    if (is_val<value_string>(val)) {
+        for (const auto & part : val->as_string().parts) {
+            if (part.is_input()) {
+                return true;
+            }
+        }
+    } else if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            if (value_has_input(item)) {
+                return true;
+            }
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & kv : val->as_ordered_object()) {
+            if (value_has_input(kv.first) || value_has_input(kv.second)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -290,7 +316,11 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    auto out = mk_val<value_string>(json_str);
+    if (value_has_input(args.get_pos(0)) || value_has_input(val_separators)) {
+        out->mark_input();
+    }
+    return out;
 }
 
 static value & get_attribute(const value & val, const value & attr, value & default_val) {
@@ -405,7 +435,11 @@ static value toobject(const func_args & args) {
         if (is_val<value_kwarg>(arg)) {
             auto kwarg = cast_val<value_kwarg>(arg);
             JJ_DEBUG("namespace/dict: adding key '%s'", kwarg->key.c_str());
-            out->insert(kwarg->key, kwarg->val);
+            if (kwarg->key_val) {
+                out->insert(kwarg->key_val, kwarg->val);
+            } else {
+                out->insert(kwarg->key, kwarg->val);
+            }
         } else if (!iter_first) {
             throw raised_exception("namespace/dict() arguments must be kwargs, dict and/or iterable of tuples, not " + arg->type());
         }
@@ -435,7 +469,10 @@ const func_builtins & global_builtins() {
             // TODO: make sure this is the same behavior as Python's strftime
             char buf[100];
             if (std::strftime(buf, sizeof(buf), format.c_str(), std::localtime(&args.ctx.current_time))) {
-                return mk_val<value_string>(std::string(buf));
+                // text of the format is copied to the result
+                auto out = mk_val<value_string>(std::string(buf));
+                out->mark_input(args.get_pos(0)->as_string().any_mark());
+                return out;
             } else {
                 throw raised_exception("strftime_now: failed to format time");
             }
@@ -828,17 +865,15 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
             auto result = mk_val<value_array>();
+            const jinja::string input = val_input->as_string();
+            size_t start = 0;
             size_t pos = 0;
-            std::string token;
-            while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
-                str.erase(0, pos + delim.length());
+            while ((pos = str.find(delim, start)) != std::string::npos && maxsplit != 0) {
+                result->push_back(mk_val<value_string>(input.substr(start, pos - start)));
+                start = pos + delim.length();
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_val<value_string>(input.substr(start)));
             return result;
         }},
         {"rsplit", [](const func_args & args) -> value {
@@ -855,17 +890,15 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
             auto result = mk_val<value_array>();
+            const jinja::string input = val_input->as_string();
+            size_t end = str.size();
             size_t pos = 0;
-            std::string token;
-            while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
-                str.erase(pos);
+            while (end >= delim.size() && (pos = str.rfind(delim, end - delim.size())) != std::string::npos && maxsplit != 0) {
+                result->push_back(mk_val<value_string>(input.substr(pos + delim.length(), end - pos - delim.length())));
+                end = pos;
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_val<value_string>(input.substr(0, end)));
             result->reverse();
             return result;
         }},
@@ -878,27 +911,32 @@ const func_builtins & value_string_t::get_builtins() const {
             if (count > 0) {
                 throw not_implemented_exception("String replace with count argument not implemented");
             }
-            if (count != 0 && old_str != new_str) {
-                size_t pos = 0;
-                if (old_str.empty()) {
-                    std::string new_res;
-                    new_res.reserve(str.length() + new_str.length() * (str.length() + 1));
-                    new_res += new_str;
-                    for (const char c : str) {
-                        new_res.push_back(c);
-                        new_res += new_str;
-                    }
-                    str = new_res;
-                } else {
-                    while ((pos = str.find(old_str, pos)) != std::string::npos) {
-                        str.replace(pos, old_str.length(), new_str);
-                        pos += new_str.length();
-                    }
-                }
+            const jinja::string input = args.get_pos(0)->as_string();
+            if (count == 0) {
+                return mk_val<value_string>(input);
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            return res;
+            const jinja::string inserted = args.get_pos(2)->as_string();
+            jinja::string out;
+            if (old_str.empty()) {
+                out.append(inserted);
+                for (size_t i = 0; i < str.size(); i++) {
+                    out.append(input.substr(i, 1));
+                    out.append(inserted);
+                }
+            } else {
+                size_t start = 0;
+                for (size_t pos; (pos = str.find(old_str, start)) != std::string::npos; start = pos + old_str.length()) {
+                    out.append(input.substr(start, pos - start));
+                    out.append(inserted);
+                }
+                out.append(input.substr(start));
+            }
+            // a result made from input only is input as a whole
+            if (input.common_mark()) {
+                return mk_val<value_string>(jinja::string(out.str(), input.common_mark()));
+            }
+            out.merge_parts();
+            return mk_val<value_string>(out);
         }},
         {"format", [](const func_args & args) -> value {
             value val_input = args.get_pos(0);
@@ -906,33 +944,29 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("format() first argument must be a string");
             }
             const jinja::string & fmt = val_input->as_string();
-            const uint32_t fmt_mark = fmt.common_mark();
 
             const std::string str = fmt.str();
             jinja::string result;
-            std::string literal;
-            auto flush_literal = [&]() {
-                if (!literal.empty()) {
-                    result.parts.push_back({fmt_mark, literal});
-                    literal.clear();
+            size_t start = 0; // of the literal chunk
+            auto flush_literal = [&](size_t end) {
+                if (end > start) {
+                    result.append(fmt.substr(start, end - start));
                 }
             };
 
             size_t arg_idx = 1; // positional args follow the format string
             for (size_t i = 0; i < str.size(); ++i) {
                 if (str[i] != '{') {
-                    literal += str[i];
                     continue;
                 }
                 if (i + 1 >= str.size() || str[i + 1] != '}') {
                     throw not_implemented_exception("format() only supports simple '{}' placeholders");
                 }
-                ++i;
-                flush_literal();
-                const jinja::string arg_str = args.get_pos(arg_idx++)->as_string();
-                result.parts.insert(result.parts.end(), arg_str.parts.begin(), arg_str.parts.end());
+                flush_literal(i);
+                start = ++i + 1;
+                result.append(args.get_pos(arg_idx++)->as_string());
             }
-            flush_literal();
+            flush_literal(str.size());
             return mk_val<value_string>(result);
         }},
         {"int", [](const func_args & args) -> value {
@@ -1012,10 +1046,10 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             auto input = args.get_pos(0);
             // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
-            auto sliced = slice(input->as_string().str(), start, stop, step);
-            auto res = mk_val<value_string>(sliced);
-            res->val_str.mark_input_based_on(input->as_string());
-            return res;
+            const jinja::string str = input->as_string();
+            std::vector<size_t> positions(str.length());
+            std::iota(positions.begin(), positions.end(), 0);
+            return mk_val<value_string>(str.select(slice(positions, start, stop, step)));
         }},
         {"safe", [](const func_args & args) -> value {
             // no-op for now
@@ -1032,37 +1066,40 @@ const func_builtins & value_string_t::get_builtins() const {
             if (!is_val<value_string>(val_input)) {
                 throw raised_exception("indent() first argument must be a string");
             }
-            std::string indent;
+            jinja::string indent(std::string("    "));
             if (is_val<value_int>(val_width)) {
-                indent.assign(val_width->as_int(), ' ');
+                indent = jinja::string(std::string(val_width->as_int(), ' '));
             } else if (is_val<value_string>(val_width)) {
-                indent = val_width->as_string().str();
-            } else {
-                indent = "    ";
+                indent = val_width->as_string();
             }
-            std::string indented;
-            std::string input = val_input->as_string().str();
-            std::istringstream iss = std::istringstream(input);
-            std::string line;
-            while (std::getline(iss, line)) {
-                if (!indented.empty()) {
-                    indented.push_back('\n');
+            const jinja::string input = val_input->as_string();
+            const std::string str = input.str();
+            jinja::string indented;
+            size_t pos = 0;
+            // a line starts at the start of the text and after each newline, as in jinja2 do_indent()
+            auto start_line = [&]() {
+                if (pos == 0 ? first : blank || (pos < str.size() && str[pos] != '\n')) {
+                    indented.append(indent);
                 }
-                if ((indented.empty() ? first : (!line.empty() || blank))) {
-                    indented += indent;
+            };
+            start_line();
+            for (const auto & part : input.parts) {
+                for (size_t from = 0; from < part.val.size();) {
+                    const size_t nl = part.val.find('\n', from);
+                    const size_t to = nl == std::string::npos ? part.val.size() : nl + 1;
+                    indented.parts.push_back({part.mark, part.val.substr(from, to - from)});
+                    pos += to - from;
+                    from = to;
+                    if (nl != std::string::npos) {
+                        start_line();
+                    }
                 }
-                indented += line;
             }
-            if (!input.empty() && input.back() == '\n') {
-                indented.push_back('\n');
-                if (blank) {
-                    indented += indent;
-                }
+            if (indented.parts.empty() || input.common_mark()) {
+                return mk_val<value_string>(jinja::string(indented.str(), input.common_mark()));
             }
-
-            auto res = mk_val<value_string>(indented);
-            res->val_str.mark_input_based_on(val_input->as_string());
-            return res;
+            indented.merge_parts();
+            return mk_val<value_string>(indented);
         }},
         {"join", string_join_not_implemented},
     };
@@ -1196,8 +1233,8 @@ const func_builtins & value_array_t::get_builtins() const {
             value attribute = args.get_kwarg_or_pos("attribute", 2);
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            const jinja::string delim = val_delim->is_undefined() ? jinja::string(std::string()) : val_delim->as_string();
+            jinja::string result;
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1206,11 +1243,12 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                result.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    result.append(delim);
                 }
             }
+            result.merge_parts();
             return mk_val<value_string>(result);
         }},
         {"string", [](const func_args & args) -> value {
@@ -1602,7 +1640,9 @@ static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark, depth + 1));
+            auto key = mk_val<value_string>(it.key());
+            key->mark_input(mark);
+            obj->insert(value(key), from_json(it.value(), mark, depth + 1));
         }
         return obj;
     } else {
@@ -1693,6 +1733,7 @@ static void value_mark_input_impl(const value & val, uint32_t mark, int depth) {
         }
     } else if (is_val<value_object>(val)) {
         for (const auto & kv : val->as_ordered_object()) {
+            value_mark_input_impl(kv.first, mark, depth + 1);
             value_mark_input_impl(kv.second, mark, depth + 1);
         }
     }
@@ -1885,18 +1926,25 @@ std::string value_to_json(const value & val, int indent, const std::string_view 
 }
 
 // TODO: avoid circular references
-std::string value_to_string_repr(const value & val) {
+string value_to_string_repr(const value & val) {
     if (is_val<value_string>(val)) {
-        const std::string val_str = val->as_string().str();
-
-        if (val_str.find('\'') != std::string::npos) {
-            return value_to_json(val);
-        } else {
-            return "'" + val_str + "'";
+        const string str = val->as_string();
+        if (str.str().find('\'') != std::string::npos) {
+            string out(value_to_json(val));
+            if (value_has_input(val)) {
+                out.mark_input();
+            }
+            return out;
         }
-    } else {
-        return val->as_repr();
+        string out(std::string("'"));
+        out.append(str);
+        out.append(string(std::string("'")));
+        return out;
     }
+    if (is_val<value_array>(val) || is_val<value_object>(val)) {
+        return val->as_string();
+    }
+    return val->as_repr();
 }
 
 // stats utility

@@ -290,6 +290,17 @@ static void test(void) {
     assert(params.n_predict == 6789);
     assert(params.n_batch == 9090);
 
+    // literal input needs the Jinja input marking
+    {
+        common_params literal_params;
+        argv = {"binary_name", "--literal-input-tokens", "--no-jinja"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), literal_params, LLAMA_EXAMPLE_SERVER));
+        literal_params = {};
+        argv = {"binary_name", "--literal-input-tokens", "--jinja"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), literal_params, LLAMA_EXAMPLE_SERVER));
+        assert(literal_params.literal_input_tokens);
+    }
+
     // --draft cannot be used outside llama-speculative
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));

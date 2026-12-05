@@ -118,6 +118,7 @@ struct task_params {
     std::string           control_cmpl_id;
     std::vector<float>    control_audio; // PCM F32 samples for SERVER_CONTROL_ACTION_AUDIO_APPEND
     std::string           control_text;  // raw text, special tokens are parsed
+    llama_tokens          control_tokens; // tokens of control_text, if it holds input that stays text
     server_control_response control_response;
 
     // reported in generation_settings, parsing itself is owned by the chat session

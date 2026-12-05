@@ -1,3 +1,4 @@
+#include <chrono>
 #include <string>
 #include <iostream>
 #include <random>
@@ -1364,6 +1365,78 @@ static void test_filters(testing & t) {
         "foo\n>>>>bar"
     );
 
+    test_template(t, "indent keeps a leading empty line",
+        "{{ data|indent(2) }}",
+        {{ "data", "\nfoo" }},
+        "\n  foo"
+    );
+
+    test_template(t, "indent keeps leading empty lines",
+        "{{ data|indent(2) }}",
+        {{ "data", "\n\nfoo\n" }},
+        "\n\n  foo\n"
+    );
+
+    test_template(t, "indent first with a leading empty line",
+        "{{ data|indent(2, true) }}",
+        {{ "data", "\nfoo" }},
+        "  \n  foo"
+    );
+
+    test_template(t, "indent blank with leading empty lines",
+        "{{ data|indent(2, false, true) }}",
+        {{ "data", "\n\nfoo\n" }},
+        "\n  \n  foo\n  "
+    );
+
+    test_template(t, "indent first of an empty string",
+        "{{ data|indent(2, true) }}",
+        {{ "data", "" }},
+        "  "
+    );
+
+    test_template(t, "indent a newline only",
+        "{{ data|indent(2) }}|{{ data|indent(2, true, true) }}",
+        {{ "data", "\n" }},
+        "\n|  \n  "
+    );
+
+    test_template(t, "capitalize a concatenated string",
+        "{{ (a ~ b) | capitalize }}",
+        {{ "a", "hello " }, { "b", "World" }},
+        "Hello world"
+    );
+
+    test_template(t, "title of a concatenated string",
+        "{{ (a ~ b ~ c) | title }}",
+        {{ "a", "hel" }, { "b", "LO wor" }, { "c", "LD" }},
+        "Hello World"
+    );
+
+    test_template(t, "title of a string concatenated at a separator",
+        "{{ (a ~ b) | title }}",
+        {{ "a", "a-" }, { "b", "b" }},
+        "A-B"
+    );
+
+    test_template(t, "title word separators",
+        "{{ data|title }}",
+        {{ "data", "foo-bar (BAZ) {qux} [quux] <corge> --a\tb\nc" }},
+        "Foo-Bar (Baz) {Qux} [Quux] <Corge> --A\tB\nC"
+    );
+
+    test_template(t, "title does not split at other punctuation",
+        "{{ data|title }}",
+        {{ "data", "a)B]C}D>E_F.G/H'I|J" }},
+        "A)b]c}d>e_f.g/h'i|j"
+    );
+
+    test_template(t, "title splits at unicode white space",
+        "{{ data|title }}",
+        {{ "data", "a\xc2\xa0" "b\xe3\x80\x80" "c\x1c" "d X\xc3\xa9" "A" }},
+        "A\xc2\xa0" "B\xe3\x80\x80" "C\x1c" "D X\xc3\xa9" "a"
+    );
+
     test_template(t, "chained filters",
         "{{ '  HELLO  '|trim|lower }}",
         json::object(),
@@ -2020,6 +2093,12 @@ static void test_string_methods(testing & t) {
         "{{ s.title() }}",
         {{"s", "hello world"}},
         "Hello World"
+    );
+
+    test_template(t, "string.title() with separators",
+        "{{ s.title() }}",
+        {{"s", "hello-world (again)"}},
+        "Hello-World (Again)"
     );
 
     test_template(t, "string.capitalize()",
@@ -3118,18 +3197,100 @@ static void test_string_parts(testing & t) {
         res = render_marked("{{ (a ~ b) | replace('x', 'y') }}");
         t.assert_true("a and b are still input", res.parts.size() == 1 && res.parts[0].mark == jinja::MARK_INPUT);
 
-        // mixed with template string, no longer input
+        // mixed with template string, each part keeps its own mark
         res = render_marked("{{ (a ~ '-') | replace('x', 'y') }}");
-        t.assert_true("a and template is not input", res.parts.size() == 1 && res.parts[0].mark == 0);
+        t.assert_true("only a is input", res.parts.size() == 2 && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A) && res.parts[1].mark == 0);
 
         res = render_marked("{{ ab | upper }}");
         t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
     });
 
+    t.test("conversions keep the input mark", [](testing & t) {
+        struct row {
+            std::string tmpl;
+            std::string expected;
+            std::string input = "A"; // the bytes of the output that are input
+        };
+        static const std::vector<row> cases = {
+            // template, expected output
+            {"{{ (a ~ '-x') | replace('x', 'y') }}",                      "A-y"},
+            {"{{ ('-' ~ a ~ '-') | replace('-', '+') }}",                 "+A+"},
+            {"{{ ('x' ~ '-') | replace('x', a) }}",                       "A-"},
+            {"{% for p in (a ~ '|-').split('|') %}{{ p }}{% endfor %}",   "A-"},
+            {"{% for p in ('-|' ~ a).rsplit('|') %}{{ p }}{% endfor %}",  "-A"},
+            {"{{ (a ~ '-x')[0:2] }}",                                     "A-"},
+            {"{{ (a ~ '-')[::-1] }}",                                     "-A"},
+            {"{{ (a ~ '-')[0] }}",                                        "A"},
+            {"{% for c in a ~ '-' %}{{ c }}{% endfor %}",                 "A-"},
+            {"{{ (a ~ '\n-') | indent(2) }}",                            "A\n  -"},
+            {"{{ [a, '-'] | join('+') }}",                                "A+-"},
+            {"{{ ['-', '-'] | join(a) }}",                                "-A-"},
+            {"{{ (a ~ '-x') | upper }}",                                  "A-X"},
+            {"{{ (a ~ '-x (' ~ a) | title }}",                            "A-X (A", "AA"},
+            {"{{ (a ~ '-') | string }}",                                  "A-"},
+            {"{{ [a, '-'] | string }}",                                   "['A', '-']"},
+            {"{{ [a, '-'] }}",                                            "A-"},
+            {"{{ {'k': a} | string }}",                                   "{'k': 'A'}"},
+            {"{% for k, v in obj | items %}{{ k }}-{% endfor %}",         "A-"},
+            {"{% for k in obj %}{{ k }}-{% endfor %}",                    "A-"},
+            // a string with an apostrophe is printed as JSON, all of it is input
+            {"{{ [a ~ \"'\"] | string }}",                                "[\"A'\"]", "\"A'\""},
+            {"{{ 'x-x' | replace('', a) }}",                              "AxA-AxA", "AAAA"},
+            // a result made from input only is input as a whole
+            {"{{ a | replace('', '-') }}",                                "-A-", "-A-"},
+            // the new text is input and equal to the old template text
+            {"{{ ('x' ~ 'A') | replace('A', a) }}",                       "xA"},
+            {"{% for k, v in dict(**obj) | items %}{{ k }}-{% endfor %}", "A-"},
+            {"{% set n = namespace(**obj) %}{{ [n] | string }}",            "[{'A': 1}]"},
+            // the literal chunks of a mixed format string keep their own mark
+            {"{{ (a ~ '-{}-').format('x') }}",                            "A-x-"},
+            {"{{ ('-{}' ~ a).format(a) }}",                               "-AA", "AA"},
+            {"{{ (a ~ '\n-\n') | indent(2, true, true) }}",               "  A\n  -\n  "},
+            {"{{ ('\n' ~ a) | indent(2) }}",                              "\n  A"},
+            // text built from input by a builtin is input, also if a part of it is template text
+            {"{{ strftime_now(a ~ '-') }}",                               "A-", "A-"},
+            {"{{ [1, 2] | tojson(separators=(a, ':')) }}",                "[1A2]", "[1A2]"},
+        };
+        for (const auto & [tmpl, expected, expected_input] : cases) {
+            jinja::lexer lexer;
+            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+            jinja::context ctx(tmpl);
+            // "A" is the only input: as a value and as an object key
+            ctx.set_val("a", jinja::value_from_json(json("A"), true));
+            ctx.set_val("obj", jinja::value_from_json(json{{"A", 1}}, true));
+            jinja::runtime runtime(ctx);
+            const jinja::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string();
+            std::string input;
+            for (const auto & part : res.parts) {
+                input += part.is_input() ? part.val : "";
+            }
+            if (!t.assert_true(tmpl, res.str() == expected && input == expected_input)) {
+                t.log("rendered: " + json(res.str()).dump() + ", input: " + json(input).dump());
+            }
+        }
+    });
+
+    t.test("indent is linear in the number of lines", [](testing & t) {
+        jinja::lexer lexer;
+        jinja::program ast = jinja::parse_from_tokens(lexer.tokenize("{{ lines | join('\\n') | indent(2) }}"));
+        jinja::context ctx("");
+        constexpr size_t n = 100000; // the join gives two parts per line
+        ctx.set_val("lines", jinja::value_from_json(json(std::vector<std::string>(n, "x")), true));
+        const auto start = std::chrono::steady_clock::now();
+        jinja::runtime runtime(ctx);
+        const jinja::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        t.assert_true("result", res.length() == 4 * n - 3);
+        // well below a second, a quadratic indent takes minutes
+        if (!t.assert_true("time", ms < 20000)) {
+            t.log("took " + std::to_string(ms) + " ms");
+        }
+    });
+
     t.test("value_mark_input", [](testing & t) {
         constexpr uint32_t MARK_A = 1u << 1;
         constexpr uint32_t MARK_B = 1u << 2;
-        const std::string tmpl = "{{ a }}-{{ arr[0] }}{{ arr[1].k }}-{{ obj['__value__'] }}-{{ obj['__mark__'] }}";
+        const std::string tmpl = "{{ a }}-{{ arr[0] }}{{ arr[1].k }}-{{ obj['__value__'] }}-{{ obj['__mark__'] }}{% for k in keys %}{{ k }}{% endfor %}";
         jinja::lexer lexer;
         jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
         jinja::context ctx(tmpl);
@@ -3138,17 +3299,20 @@ static void test_string_parts(testing & t) {
             {"a",   "A"},
             {"arr", json::array({"B", {{"k", "C"}}})},
             {"obj", {{"__mark__", 0}, {"__value__", "X"}}},
+            {"keys", {{"K", 0}}},
         }, true);
         jinja::value_mark_input(ctx.get_val("a"), MARK_A);
         jinja::value_mark_input(ctx.get_val("arr"), MARK_B);
+        jinja::value_mark_input(ctx.get_val("keys"), MARK_A);
         jinja::runtime runtime(ctx);
         jinja::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string();
 
-        if (t.assert_true("6 parts", res.parts.size() == 6)) {
+        if (t.assert_true("7 parts", res.parts.size() == 7)) {
             t.assert_true("string is marked", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
             t.assert_true("nested strings are marked", res.parts[2].val == "BC" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
             t.assert_true("__mark__ in JSON is ignored", res.parts[4].val == "X" && res.parts[4].mark == jinja::MARK_INPUT);
             t.assert_true("template part", res.parts[5].val == "-0" && res.parts[5].mark == 0);
+            t.assert_true("object keys are marked", res.parts[6].val == "K" && res.parts[6].mark == (jinja::MARK_INPUT | MARK_A));
         } else {
             for (const auto & p : res.parts) {
                 t.log(std::to_string(p.mark) + ": " + p.val);

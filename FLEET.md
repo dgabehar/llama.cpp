@@ -86,6 +86,37 @@ byte), and fails unless the content-only templates are exactly the three above;
 `test_tool_choice_none_suppresses_call_opener` checks the ban on the repo's gemma-4 vocab, and on a real Qwen vocab
 when `TEST_CHAT_QWEN_GGUF=<any Qwen3.5/3.8 gguf>` is set (vocab-only load).
 
+## Realtime context overflow (added 2026-12-04)
+
+- A realtime conversation that did not fit the context aborted the server (`GGML_ASSERT` in `send_error`: a realtime
+  task holds no tokens). The size now comes from `server_realtime_slot::n_needed`.
+- The realtime `error` event of a context overflow has `n_prompt_tokens` and `n_ctx`.
+
+## Literal input tokens (added 2026-12-04)
+
+`--literal-input-tokens` (off by default; meant for `qwen4-35b`): a control token written in request input is tokenized
+as text, or the request is refused where the text cannot be kept (speech, reasoning budget texts). The covered paths and
+the limits (among them `/apply-template` followed by `/completion`) are in `tools/server/README.md`, "Literal input
+tokens". Parts:
+- `common/jinja`: string operations and object keys keep the input mark of each byte. This also runs with the flag off;
+  rendered text was compared with base `87477b76a` (every template in `models/templates` with five requests, and 44
+  string expressions): no difference.
+- Flag-off render changes, all to match Python Jinja: `indent` keeps leading empty lines (and indents an empty string
+  with `first`), `capitalize` and `title` treat a concatenated string as one string, and `title` (also the `.title()`
+  method) starts a word after Unicode white space or one of `-({[<`. Letter case still changes for ASCII only. The
+  comparison above is older than the `indent` and `title` changes.
+- Other paths: `server_decision_context` (`/v1/systemone`), `format_prompt_rerank`, `handle_tts_impl`. On an upstream
+  sync check that new decision prompt paths use `tokenize()` / `tokenize_mtmd()`.
+- `common/chat.cpp`: `common_chat_literal_segments` / `common_chat_tokenize_segments` cut and tokenize the prompt;
+  `mark_continued_message` marks a continued message for every parser and refuses one it cannot place.
+- `llama_tokenize_part` (`include/llama.h`, `src/llama-vocab.cpp`): fork-only API, tokenizes text that has other text
+  before it (no BOS/EOS, no new space prefix). `mtmd_tokenize_joined_parts` uses it. On an upstream sync check that the
+  SPM and BPE paths of `llama_vocab::impl::tokenize` still honour `is_part`.
+- LSTRIP/RSTRIP tokens are not applied across a join. `llama-vocab.cpp` sets them only for Phi-3 and some embedding
+  vocabs (mask token); `ggml-vocab-qwen35.gguf` has none.
+- Cost, CPU, workstation, qwen35 vocab, 216K-token history of 605 parts: no tags 246 ms to tokenize, plus 259 ms for the
+  literal check; with tags 292 ms plain against 587 ms literal.
+
 ## Fleet patch maintenance (added 2026-09-15)
 
 Every fork-exclusive commit on `fleet-patches` is also mirrored to a

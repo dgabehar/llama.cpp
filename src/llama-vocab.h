@@ -195,6 +195,12 @@ struct llama_vocab {
                          bool   add_special,
                          bool   parse_special = false) const;
 
+    // fork: see llama_tokenize_part()
+    std::vector<llama_token> tokenize_part(
+            const std::string & raw_text,
+                         bool   parse_special,
+                         bool   after_special) const;
+
     // does not write null-terminator to buf
     int32_t token_to_piece(
                   llama_token   token,

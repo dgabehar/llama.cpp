@@ -24,6 +24,7 @@
 #include <ctime>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <iomanip>
 #include <map>
 
@@ -865,16 +866,23 @@ bool common_chat_templates_was_explicit(const struct common_chat_templates * tmp
 }
 
 // renders a task template (e.g. "tts") with the given variables
+// parts (optional): gets the result with the variables marked as input
 static std::string common_chat_template_render(const common_chat_template & tmpl, const json & vars, const std::shared_ptr<common_tts_dicts> & tts_dicts,
-                                               const common_tts_g2p & g2p = nullptr) {
+                                               const common_tts_g2p & g2p = nullptr, common_chat_prompt * parts = nullptr) {
     jinja::context ctx(tmpl.source());
     // text normalization helpers: tts_norm_scan(), tts_norm_sub(), tts_dict() and tts_g2p(), see docs/tts-norm-patterns.md
     common_chat_tts_norm_add_builtins(ctx, tts_dicts, g2p);
-    jinja::global_from_json(ctx, vars, false);
+    jinja::global_from_json(ctx, vars, parts != nullptr);
     ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
     ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(tmpl.eos_token()));
     jinja::runtime runtime(ctx);
-    return jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog))->as_string().str();
+    const jinja::string result = jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog))->as_string();
+    if (parts) {
+        for (const auto & part : result.parts) {
+            parts->append(part.val, part.is_input());
+        }
+    }
+    return result.str();
 }
 
 // LFM3 format detection: template renders deferred tools inside <additional_tools>...</additional_tools>
@@ -957,7 +965,8 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
 }
 
 std::string common_chat_get_tts_prompt(const common_chat_templates * chat_templates, const std::string & text,
-                                       const std::string & language, const std::string & voice, const common_tts_g2p & g2p) {
+                                       const std::string & language, const std::string & voice, const common_tts_g2p & g2p,
+                                       common_chat_prompt * parts) {
     if (!chat_templates || !chat_templates->template_tts) {
         return "";
     }
@@ -965,7 +974,7 @@ std::string common_chat_get_tts_prompt(const common_chat_templates * chat_templa
         {"messages", json::array({{{"role", "user"}, {"content", text}}})},
         {"language", language},
         {"voice",    voice},
-    }, chat_templates->tts_dicts, g2p);
+    }, chat_templates->tts_dicts, g2p, parts);
 }
 
 std::string common_chat_get_speech_system_prompt(const common_chat_templates * chat_templates,
@@ -1234,7 +1243,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     }
     if (inp.contains("reasoning_effort") && inp["reasoning_effort"].is_string() && !inp["reasoning_effort"].empty()) {
         std::string reasoning_effort = inp["reasoning_effort"].get<std::string>();
-        jinja::caps_apply_reasoning_effort(ctx, reasoning_effort);
+        jinja::caps_apply_reasoning_effort(ctx, reasoning_effort, inputs.mark_input);
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
@@ -1894,11 +1903,132 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     return params;
 }
 
+// the parsers append a continued message to the prompt as template text, mark its reasoning and content as input
+// a probe message with a sentinel in each field tells where they go, so no parser needs to do this itself
+static void mark_continued_message(const common_chat_templates * tmpls, const common_chat_templates_inputs & inputs, common_chat_params & params) {
+    static const std::string REASONING = "\xEE\x80\x80" "r\xEE\x80\x81";
+    static const std::string CONTENT   = "\xEE\x80\x80" "c\xEE\x80\x81";
+    const std::string reasoning = inputs.messages.back().reasoning_content;
+    const std::string content   = inputs.messages.back().render_content();
+
+    auto probe = inputs;
+    auto & msg = probe.messages.back();
+    if (!reasoning.empty()) {
+        msg.reasoning_content = REASONING;
+    }
+    if (!content.empty()) {
+        msg.content = CONTENT;
+        msg.content_parts.clear();
+    }
+
+    common_chat_prompt prompt;
+    for (const auto & part : common_chat_templates_apply_jinja(tmpls, probe).prompt.parts) {
+        for (size_t pos = 0; pos < part.text.size();) {
+            const size_t r    = part.text.find(REASONING, pos);
+            const size_t c    = part.text.find(CONTENT, pos);
+            const size_t next = std::min(r, c);
+            prompt.append(part.text.substr(pos, next == std::string::npos ? next : next - pos), part.is_input);
+            if (next == std::string::npos) {
+                break;
+            }
+            prompt.append(next == r ? reasoning : content, true);
+            pos = next + (next == r ? REASONING : CONTENT).size();
+        }
+    }
+    // fail closed: if the template or parser changed a field, we cannot tell where its text is
+    if (prompt.str() != params.prompt.str()) {
+        throw std::invalid_argument("--literal-input-tokens: the chat template changes the continued message, its special tokens cannot be kept as text");
+    }
+    params.prompt = std::move(prompt);
+}
+
 common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                const struct common_chat_templates_inputs & inputs) {
     GGML_ASSERT(tmpls != nullptr);
-    return inputs.use_jinja ? common_chat_templates_apply_jinja(tmpls, inputs) :
-                              common_chat_templates_apply_legacy(tmpls, inputs);
+    if (!inputs.use_jinja) {
+        return common_chat_templates_apply_legacy(tmpls, inputs);
+    }
+    auto params = common_chat_templates_apply_jinja(tmpls, inputs);
+    if (inputs.literal_input_tokens && inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.messages.empty()) {
+        mark_continued_message(tmpls, inputs, params);
+    }
+    return params;
+}
+
+bool common_chat_vocab_supports_literal_input(const llama_vocab * vocab) {
+    // a part of a prompt must read back as it is, some tokenizers (UGM, BPE with an "always" metaspace) add spaces to it
+    const std::string text = "a  a ";
+    std::vector<llama_token> tokens(32);
+    const int n = llama_tokenize_part(vocab, text.data(), text.size(), tokens.data(), tokens.size(), false, false);
+    std::string out;
+    for (int i = 0; i < n; i++) {
+        out += common_token_to_piece(vocab, tokens[i], false);
+    }
+    return out == text;
+}
+
+std::vector<common_chat_prompt_part> common_chat_literal_segments(const llama_vocab * vocab, const common_chat_prompt & prompt) {
+    std::vector<common_chat_prompt_part> segments;
+    bool found = false;
+    // a special token can be cut by an empty template part, join the neighbours of the same origin first
+    common_chat_prompt joined;
+    for (const auto & part : prompt.parts) {
+        joined.append(part.text, part.is_input);
+    }
+    for (const auto & part : joined.parts) {
+        bool literal = false;
+        if (part.is_input) {
+            const auto parsed = common_tokenize(vocab, part.text, false, true);
+            // only control and unknown tokens depend on parse_special, tokenize again only if there is one
+            const bool has_special = std::any_of(parsed.begin(), parsed.end(), [&](llama_token id) {
+                return llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN);
+            });
+            literal = has_special && parsed != common_tokenize(vocab, part.text, false, false);
+        }
+        found = found || literal;
+        // keep the other parts joined, so the tokens around the joins do not change
+        if (!segments.empty() && segments.back().is_input == literal) {
+            segments.back().text += part.text;
+        } else {
+            segments.push_back({ part.text, literal });
+        }
+    }
+    if (!found) {
+        segments.clear();
+    }
+    return segments;
+}
+
+std::vector<llama_token> common_chat_tokenize_segments(const llama_vocab * vocab, const std::vector<common_chat_prompt_part> & segments, bool add_special, bool continues) {
+    std::vector<llama_token> result;
+    if (add_special && llama_vocab_get_add_bos(vocab)) {
+        result.push_back(llama_vocab_bos(vocab));
+    }
+    for (size_t i = 0; i < segments.size(); i++) {
+        const auto & segment = segments[i];
+        std::vector<llama_token> tokens;
+        if (i == 0 && !continues) {
+            tokens = common_tokenize(vocab, segment.text, false, !segment.is_input);
+        } else {
+            const bool after_special = !result.empty() &&
+                (llama_vocab_get_attr(vocab, result.back()) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN));
+            tokens.resize(segment.text.size() + 2);
+            int n = llama_tokenize_part(vocab, segment.text.data(), segment.text.size(), tokens.data(), tokens.size(), !segment.is_input, after_special);
+            if (n < 0 && n != std::numeric_limits<int32_t>::min()) {
+                tokens.resize(-n);
+                n = llama_tokenize_part(vocab, segment.text.data(), segment.text.size(), tokens.data(), tokens.size(), !segment.is_input, after_special);
+            }
+            if (n < 0) {
+                throw std::runtime_error("Tokenization failed");
+            }
+            tokens.resize(n);
+        }
+        result.insert(result.end(), tokens.begin(), tokens.end());
+    }
+    if (add_special && llama_vocab_get_add_eos(vocab)) {
+        result.push_back(llama_vocab_eos(vocab));
+    }
+    return result;
 }
 
 std::string common_chat_prompt::str() const {
@@ -1913,6 +2043,21 @@ std::string common_chat_prompt::str() const {
     out.reserve(len);
     for (const auto & part : parts) {
         out += part.text;
+    }
+    return out;
+}
+
+common_chat_prompt common_chat_prompt::substr(size_t pos, size_t n) const {
+    const size_t end = n > std::string::npos - pos ? std::string::npos : pos + n;
+    common_chat_prompt out;
+    size_t start = 0;
+    for (const auto & part : parts) {
+        const size_t from = std::max(pos, start);
+        const size_t to   = std::min(end, start + part.text.size());
+        if (from < to) {
+            out.append(part.text.substr(from - start, to - from), part.is_input);
+        }
+        start += part.text.size();
     }
     return out;
 }
@@ -1979,9 +2124,8 @@ void common_chat_input::prepend(const common_chat_input & prefix) {
     text = prefix.text + text;
 }
 
-common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text) {
+static common_chat_input common_chat_input_from_tokens(const llama_vocab * vocab, const std::string & text, const std::vector<llama_token> & tokens) {
     common_chat_input input;
-    auto tokens = common_tokenize(vocab, text, false, true);
     for (size_t i = 0; i < tokens.size(); i++) {
         std::string piece = common_token_to_piece(vocab, tokens[i], true);
         if (i == 0 && std::isspace(piece[0]) && !std::isspace(text[0])) {
@@ -1996,6 +2140,37 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
         return common_chat_input(text);
     }
     return input;
+}
+
+common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text) {
+    return common_chat_input_from_tokens(vocab, text, common_tokenize(vocab, text, false, true));
+}
+
+// the tokens of the generation prompt as they are in the literal prompt
+static std::vector<llama_token> literal_generation_tokens(const llama_vocab * vocab, const common_chat_prompt & prompt, const std::string & generation_prompt) {
+    // without add_generation_prompt the prompt can end with other text
+    const std::string full = prompt.str();
+    if (!string_ends_with(full, generation_prompt)) {
+        return {};
+    }
+    const auto tail = common_chat_literal_segments(vocab, prompt.substr(full.size() - generation_prompt.size()));
+    if (tail.empty()) {
+        return {};
+    }
+    // without BOS and EOS: the generation prompt is at the end of the text
+    const auto tokens = common_chat_tokenize_segments(vocab, common_chat_literal_segments(vocab, prompt), false);
+    size_t n      = 0;
+    size_t length = 0;
+    while (n < tokens.size() && length < generation_prompt.size()) {
+        length += common_token_to_piece(vocab, tokens[tokens.size() - 1 - n++], true).size();
+    }
+    std::vector<llama_token> result(tokens.end() - n, tokens.end());
+    std::string text;
+    for (const auto token : result) {
+        text += common_token_to_piece(vocab, token, true);
+    }
+    // a token can span the start of the generation prompt, then tokenize it on its own
+    return text == generation_prompt ? result : common_chat_tokenize_segments(vocab, tail, false, true);
 }
 
 common_chat_msg common_chat_parse(const common_chat_input &         input,
@@ -2158,7 +2333,13 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     parser_params.debug             = params.debug;
     parser_params.parser            = std::move(applied.parser);
 
-    if (vocab) {
+    if (vocab && inputs.literal_input_tokens) {
+        generation_tokens = literal_generation_tokens(vocab, prompt_parts, generation_prompt_text);
+    }
+
+    if (!generation_tokens.empty()) {
+        parser_params.generation_prompt = common_chat_input_from_tokens(vocab, applied.generation_prompt, generation_tokens);
+    } else if (vocab) {
         parser_params.generation_prompt = common_chat_input_tokenize(vocab, applied.generation_prompt);
     } else if (params.tokenize) {
         parser_params.generation_prompt = params.tokenize(applied.generation_prompt);
@@ -2378,6 +2559,7 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     }
     sampling.grammar_lazy      = grammar_lazy;
     sampling.generation_prompt = generation_prompt_text;
+    sampling.generation_tokens = generation_tokens;
     sampling.preserved_tokens.insert(preserved_tokens.begin(), preserved_tokens.end());
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
     for (const auto token : suppressed) {

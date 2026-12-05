@@ -816,7 +816,6 @@ static value tts_norm_builtin_scan(const func_args & args) {
     args.ensure_val<value_string>(args.get_pos(0));
     const string text_val = args.get_pos(0)->as_string();
     const std::string text = text_val.str();
-    const uint32_t mark = text_val.common_mark();
 
     const auto rule_srcs = tts_norm_rules_from_value(args.get_pos(1));
     std::vector<common_tts_norm_pattern> patterns;
@@ -830,7 +829,7 @@ static value tts_norm_builtin_scan(const func_args & args) {
     }
 
     auto mk_str = [&](size_t start, size_t end) -> value {
-        return mk_val<value_string>(string(text.substr(start, end - start), mark));
+        return mk_val<value_string>(text_val.substr(start, end - start));
     };
 
     auto out = mk_val<value_array>();
@@ -855,7 +854,7 @@ static value tts_norm_builtin_sub(const func_args & args) {
     const string text_val = args.get_pos(0)->as_string();
     const common_tts_norm_pattern pattern(args.get_pos(1)->as_string().str());
     const std::string res = common_tts_norm_sub(text_val.str(), pattern, args.get_pos(2)->as_string().str());
-    return mk_val<value_string>(string(res, text_val.common_mark()));
+    return mk_val<value_string>(string(res, text_val.any_mark()));
 }
 
 bool common_tts_dict_find(const common_tts_dict & dict, const std::string & key, std::string & value) {
@@ -892,11 +891,12 @@ void common_chat_tts_norm_add_builtins(context & ctx, std::shared_ptr<const comm
     ctx.set_val("tts_g2p",       mk_val<value_func>("tts_g2p", [g2p](const func_args & args) -> value {
         args.ensure_count(1, 1);
         args.ensure_vals<value_string>();
-        const std::string out = g2p ? g2p(args.get_pos(0)->as_string().str()) : std::string();
+        const string word = args.get_pos(0)->as_string();
+        const std::string out = g2p ? g2p(word.str()) : std::string();
         if (out.empty()) {
             return mk_val<value_none>();
         }
-        return mk_val<value_string>(out);
+        return mk_val<value_string>(string(out, word.any_mark()));
     }));
 }
 

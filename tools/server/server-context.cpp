@@ -1472,6 +1472,7 @@ private:
 
         try {
             decision.init(model_tgt);
+            decision.literal_input_tokens = params_base.literal_input_tokens;
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
@@ -1912,6 +1913,11 @@ private:
                 return false;
             }
 
+            if (params_base.literal_input_tokens && !common_chat_vocab_supports_literal_input(llama_model_get_vocab(model_tgt))) {
+                SRV_ERR("%s: --literal-input-tokens is not supported with the tokenizer of this model\n", __func__);
+                return false;
+            }
+
             // IMPORTANT: chat_params is reused across sleeping / resuming states,
             //            never store llama_context/llama_model pointers in chat_params,
             //            as they may be invalidated after sleeping
@@ -1930,7 +1936,8 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* json_schema           */ params_base.sampling.json_schema
+                /* json_schema           */ params_base.sampling.json_schema,
+                /* literal_input_tokens  */ params_base.literal_input_tokens
             };
 
             {
@@ -3750,6 +3757,7 @@ private:
                                 std::move(task.params.control_text),
                                 std::move(task.params.control_audio),
                                 task.params.control_response,
+                                std::move(task.params.control_tokens),
                             });
                         }
                         slot->audio_wait = false;
@@ -4391,7 +4399,8 @@ private:
                 return;
             }
             if (!slot.rt->update()) {
-                send_error(slot, slot.rt->error, slot.rt->error_type);
+                // a realtime task holds no tokens, the size comes from the conversation
+                send_error(slot.task->id, slot.rt->error, slot.rt->error_type, slot.rt->n_needed, slot.n_ctx);
                 slot.release();
                 return;
             }
@@ -6113,7 +6122,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        // only the chat endpoints have prompt parts, the session of the other endpoints is empty
+        std::vector<common_chat_prompt_part> segments;
+        if (meta->chat_params.literal_input_tokens) {
+            segments = common_chat_literal_segments(ctx_server.vocab, chat_session.prompt());
+        }
+
+        if (!segments.empty()) {
+            if (ctx_server.mctx != nullptr) {
+                inputs.push_back(process_mtmd_prompt(ctx_server.mctx, "", files, ctx_server.init_opt, false, segments));
+            } else {
+                inputs.push_back(server_tokens(common_chat_tokenize_segments(ctx_server.vocab, segments, true), false));
+            }
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -7835,7 +7856,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
         std::vector<server_task> tasks;
         tasks.reserve(documents.size());
         for (size_t i = 0; i < documents.size(); i++) {
-            auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx, query_str, documents[i], query_files, document_files[i], ctx_server.init_opt);
+            auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx, query_str, documents[i], query_files, document_files[i], ctx_server.init_opt, meta->chat_params.literal_input_tokens);
             server_task task = server_task(SERVER_TASK_TYPE_RERANK);
             task.id     = rd.get_new_id();
             task.tokens = std::move(tmp);
@@ -7907,7 +7928,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         char buf[512];
         return mtmd_gen_audio_g2p(ctx_server.mctx, word.c_str(), buf, sizeof(buf)) > 0 ? std::string(buf) : std::string();
     };
-    const std::string tts_prompt = raw_prompt ? std::string() : common_chat_get_tts_prompt(meta->chat_params.tmpls.get(), prompt, lang, voice, g2p);
+    const bool literal           = meta->chat_params.literal_input_tokens;
+    common_chat_prompt tts_parts;
+    const std::string tts_prompt = raw_prompt ? std::string() : common_chat_get_tts_prompt(meta->chat_params.tmpls.get(), prompt, lang, voice, g2p, literal ? &tts_parts : nullptr);
+    const std::string speaker_ref_text = json_value(body, "speaker_ref_text", std::string());
+    if (literal) {
+        // the audio pipeline only takes text and would read the special tokens again
+        bool has_special = !common_chat_literal_segments(ctx_server.vocab, tts_parts).empty();
+        for (const auto & text : { prompt, lang, speaker_ref_text }) {
+            common_chat_prompt input;
+            input.append(text, true);
+            has_special = has_special || !common_chat_literal_segments(ctx_server.vocab, input).empty();
+        }
+        if (has_special) {
+            res->error(format_error_response("--literal-input-tokens: speech cannot keep special tokens in the input as text", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    }
     // a model with predefined voices only speaks with one of them
     mtmd::bitmap_ptr voice_ref;
     if (!voice.empty() && info.n_voices > 0) {
@@ -7919,7 +7956,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     }
     task.tts_inp.set_prompt(tts_prompt.empty() ? prompt : tts_prompt);
     task.tts_inp.set_lang(lang);
-    task.tts_inp.set_speaker_ref_text(json_value(body, "speaker_ref_text", std::string()));
+    task.tts_inp.set_speaker_ref_text(speaker_ref_text);
     task.tts_inp.data.stream    = stream;
     task.tts_inp.data.out_type  = response_format == "pcm" || pcm16
         ? MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM
@@ -8095,7 +8132,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             return res;
     }
 
-    common_chat_session session; // dummy, unused
+    common_chat_session session;
     json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
@@ -8106,12 +8143,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
+    std::vector<common_chat_prompt_part> segments;
+    if (meta->chat_params.literal_input_tokens) {
+        segments = common_chat_literal_segments(ctx_server.vocab, session.prompt());
+    }
+
     size_t n_tokens;
     if (ctx_server.mctx != nullptr) {
         if (!prompt.is_string()) {
             throw std::runtime_error("for mtmd, input prompt must be a string.");
         }
-        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true).size();
+        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true, segments).size();
+    } else if (!segments.empty()) {
+        n_tokens = common_chat_tokenize_segments(ctx_server.vocab, segments, true).size();
     } else {
         n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
     }

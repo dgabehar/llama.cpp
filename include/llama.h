@@ -1363,6 +1363,17 @@ extern "C" {
                             bool   add_special,
                             bool   parse_special);
 
+    // fork: tokenize a part of a longer text that has more text before it: no BOS or EOS and no new space prefix
+    // after_special: the text before the part ends with a special token
+    LLAMA_API int32_t llama_tokenize_part(
+        const struct llama_vocab * vocab,
+                      const char * text,
+                         int32_t   text_len,
+                     llama_token * tokens,
+                         int32_t   n_tokens_max,
+                            bool   parse_special,
+                            bool   after_special);
+
     // Token Id -> Piece.
     // Uses the vocabulary in the provided context.
     // Does not write null terminator to the buffer.

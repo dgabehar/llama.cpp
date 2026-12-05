@@ -945,6 +945,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    if (params.literal_input_tokens && !params.use_jinja) {
+        throw std::invalid_argument("error: --literal-input-tokens needs --jinja, the other templates do not mark the input\n");
+    }
+
     if (params.escape) {
         string_process_escapes(params.prompt);
         string_process_escapes(params.input_prefix);
@@ -3821,6 +3825,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.use_jinja = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_MTMD}).set_env("LLAMA_ARG_JINJA"));
+    add_opt(common_arg(
+        {"--literal-input-tokens"},
+        {"--no-literal-input-tokens"},
+        string_format("tokenize control tokens written in chat messages and tools as plain text, so that only the chat template can create them (default: %s)", params.literal_input_tokens ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.literal_input_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LITERAL_INPUT_TOKENS"));
     add_opt(common_arg(
         {"--reasoning-format"}, "FORMAT",
         "controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:\n"

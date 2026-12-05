@@ -644,7 +644,7 @@ struct common_sampler * common_sampler_init(
     std::vector<llama_token> prefill_tokens;
     if (!params.generation_prompt.empty()) {
         GGML_ASSERT(vocab != nullptr);
-        auto tokens = common_tokenize(vocab, params.generation_prompt, false, true);
+        auto tokens = params.generation_tokens.empty() ? common_tokenize(vocab, params.generation_prompt, false, true) : params.generation_tokens;
         for (size_t i = 0; i < tokens.size(); i++) {
             std::string piece = common_token_to_piece(vocab, tokens[i], true);
             if (i == 0 && std::isspace(piece[0]) && !std::isspace(params.generation_prompt[0])) {

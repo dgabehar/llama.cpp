@@ -146,13 +146,13 @@ struct realtime_conversation {
     common_chat_tool_choice       tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
 
     // the text around a turn, from the chat template
-    std::string first_header; // system prompt + first user header
-    std::string user_header;
-    std::string user_footer;
-    std::string assistant_header;
-    std::string assistant_footer;
-    std::string tool_header;  // around a tool result
-    std::string tool_footer;
+    common_chat_prompt first_header; // system prompt + first user header
+    common_chat_prompt user_header;
+    common_chat_prompt user_footer;
+    common_chat_prompt assistant_header;
+    common_chat_prompt assistant_footer;
+    common_chat_prompt tool_header;  // around a tool result
+    common_chat_prompt tool_footer;
 
     // conversation state, owned by the reader thread
     bool        started   = false; // something went into the slot, the session config is fixed
@@ -161,7 +161,7 @@ struct realtime_conversation {
     int64_t     n_turn_samples = 0; // audio of the open turn, at the model rate
     bool        tool_results = false; // tool results went in after the last response, the next one answers them
     int         n_turns   = 0;
-    std::string next_header;       // text that goes in before the next user turn
+    common_chat_prompt next_header; // text that goes in before the next user turn
     mtmd_helper::resampler_ptr resampler; // input_rate -> model rate
 
     // the item or response the results belong to, shared with the result loop
@@ -248,14 +248,20 @@ struct realtime_conversation {
     // slot controls, run on the slot in the order they are posted
     //
 
-    bool control(server_control_action action, std::string text = {}, std::vector<float> audio = {},
+    bool control(server_control_action action, const common_chat_prompt & text = {}, std::vector<float> audio = {},
                  server_control_response response = {}) {
         server_response_reader ctl(deps.queue_tasks, deps.queue_results, 1);
         server_task task(SERVER_TASK_TYPE_CONTROL);
         task.id                       = ctl.get_new_id();
         task.params.control_action    = action;
         task.params.control_cmpl_id   = id;
-        task.params.control_text      = std::move(text);
+        task.params.control_text      = text.str();
+        if (deps.meta.chat_params.literal_input_tokens) {
+            const auto segments = common_chat_literal_segments(deps.vocab, text);
+            if (!segments.empty()) {
+                task.params.control_tokens = common_chat_tokenize_segments(deps.vocab, segments, false);
+            }
+        }
         task.params.control_audio     = std::move(audio);
         task.params.control_response  = response;
         ctl.post_task(std::move(task));
@@ -287,11 +293,29 @@ struct realtime_conversation {
         inputs.reasoning_format      = chat.reasoning_format;
         inputs.chat_template_kwargs  = chat.chat_template_kwargs;
         inputs.tools                 = tools;
+        inputs.literal_input_tokens  = chat.literal_input_tokens;
         return inputs;
     }
 
-    std::string render(const std::vector<common_chat_msg> & messages, bool add_generation_prompt = false) const {
-        return common_chat_templates_apply(deps.meta.chat_params.tmpls.get(), chat_inputs(messages, add_generation_prompt)).prompt.str();
+    common_chat_prompt render(const std::vector<common_chat_msg> & messages, bool add_generation_prompt = false) const {
+        return common_chat_templates_apply(deps.meta.chat_params.tmpls.get(), chat_inputs(messages, add_generation_prompt)).prompt;
+    }
+
+    static common_chat_prompt concat(std::initializer_list<common_chat_prompt> prompts) {
+        common_chat_prompt out;
+        for (const auto & prompt : prompts) {
+            for (const auto & part : prompt.parts) {
+                out.append(part.text, part.is_input);
+            }
+        }
+        return out;
+    }
+
+    // text from the client
+    static common_chat_prompt client_text(const std::string & text) {
+        common_chat_prompt out;
+        out.append(text, true);
+        return out;
     }
 
     // the text around a user and an assistant turn, from placeholder messages
@@ -313,10 +337,14 @@ struct realtime_conversation {
             all.insert(all.end(), rest.begin(), rest.end());
             return render(all, add_generation_prompt);
         };
-        const std::string a = with({msg("user", user)});
-        const std::string g = with({msg("user", user)}, true);
-        const std::string c = with({msg("user", user), msg("assistant", reply)});
-        const std::string d = with({msg("user", user), msg("assistant", reply), msg("user", user)});
+        const auto pa_ = with({msg("user", user)});
+        const auto pg_ = with({msg("user", user)}, true);
+        const auto pc_ = with({msg("user", user), msg("assistant", reply)});
+        const auto pd_ = with({msg("user", user), msg("assistant", reply), msg("user", user)});
+        const std::string a = pa_.str();
+        const std::string g = pg_.str();
+        const std::string c = pc_.str();
+        const std::string d = pd_.str();
 
         const size_t pa = a.find(user);
         const size_t pc = c.find(reply);
@@ -326,11 +354,11 @@ struct realtime_conversation {
             return false;
         }
         // the response opens with the generation prompt, a past turn may render differently (e.g. its think block)
-        first_header     = a.substr(0, pa);
-        user_footer      = a.substr(pa + user.size());
-        assistant_header = g.substr(a.size());
-        assistant_footer = c.substr(pc + reply.size());
-        user_header      = d.substr(c.size(), pd - c.size());
+        first_header     = pa_.substr(0, pa);
+        user_footer      = pa_.substr(pa + user.size());
+        assistant_header = pg_.substr(a.size());
+        assistant_footer = pc_.substr(pc + reply.size());
+        user_header      = pd_.substr(c.size(), pd - c.size());
 
         // a tool result follows the assistant turn that called the tool
         if (!tools.empty()) {
@@ -339,14 +367,15 @@ struct realtime_conversation {
             call.tool_calls.push_back({tools[0].name, "{}", "call_0"});
             common_chat_msg res = msg("tool", result);
             res.tool_call_id = "call_0";
-            const std::string e  = with({msg("user", user), call});
-            const std::string f  = with({msg("user", user), call, res});
+            const std::string e  = with({msg("user", user), call}).str();
+            const auto        pf_ = with({msg("user", user), call, res});
+            const std::string f  = pf_.str();
             const size_t      pf = f.find(result, e.size());
             if (pf == std::string::npos || f.compare(0, e.size(), e) != 0) {
                 return false;
             }
-            tool_header = f.substr(e.size(), pf - e.size());
-            tool_footer = f.substr(pf + result.size());
+            tool_header = pf_.substr(e.size(), pf - e.size());
+            tool_footer = pf_.substr(pf + result.size());
         }
         return true;
     }
@@ -369,18 +398,18 @@ struct realtime_conversation {
         if (turn_open) {
             return true;
         }
-        std::string header = n_turns == 0 ? first_header : next_header + user_header;
+        common_chat_prompt header = n_turns == 0 ? first_header : concat({next_header, user_header});
         if (type == "transcription") {
             // most models take the instruction before the audio, the others get it in on_commit
             const auto preset = common_chat_get_asr_prompt(deps.meta.chat_params.tmpls.get(), language, 0.0, prompt);
             if (!preset.media_first) {
-                header += asr_user_text(preset);
+                header.append(asr_user_text(preset), true);
             }
         }
         if (!control(SERVER_CONTROL_ACTION_TEXT_APPEND, header)) {
             return false;
         }
-        next_header.clear();
+        next_header = {};
         started   = true;
         turn_open = true;
         return true;
@@ -494,13 +523,13 @@ struct realtime_conversation {
         if (preset.needs_audio_length) {
             preset = common_chat_get_asr_prompt(tmpls, language, (double) n_audio / mtmd_get_audio_sample_rate(deps.mctx), prompt);
         }
-        const std::string after_audio = preset.media_first ? asr_user_text(preset) : "";
+        const common_chat_prompt after_audio = client_text(preset.media_first ? asr_user_text(preset) : "");
 
         server_control_response response;
         response.n_predict = max_output_tokens;
         response.out_mode  = MTMD_HELPER_GEN_AUDIO_OUT_TEXT;
         response.sampling  = response_sampling(nullptr);
-        if (!control(SERVER_CONTROL_ACTION_RESPONSE_CREATE, after_audio + user_footer + assistant_header, {}, response)) {
+        if (!control(SERVER_CONTROL_ACTION_RESPONSE_CREATE, concat({after_audio, user_footer, assistant_header}), {}, response)) {
             return;
         }
         control(SERVER_CONTROL_ACTION_CLEAR);
@@ -535,7 +564,7 @@ struct realtime_conversation {
             }
             text += json_value(part, "text", std::string());
         }
-        if (!ensure_turn() || !control(SERVER_CONTROL_ACTION_TEXT_APPEND, text)) {
+        if (!ensure_turn() || !control(SERVER_CONTROL_ACTION_TEXT_APPEND, client_text(text))) {
             return;
         }
         std::lock_guard<std::mutex> lock(mutex);
@@ -554,10 +583,10 @@ struct realtime_conversation {
             return;
         }
         const std::string output = json_value(item, "output", std::string());
-        if (!control(SERVER_CONTROL_ACTION_TEXT_APPEND, next_header + tool_header + output + tool_footer)) {
+        if (!control(SERVER_CONTROL_ACTION_TEXT_APPEND, concat({next_header, tool_header, client_text(output), tool_footer}))) {
             return;
         }
-        next_header.clear();
+        next_header = {};
         tool_results = true;
 
         std::lock_guard<std::mutex> lock(mutex);
@@ -614,7 +643,7 @@ struct realtime_conversation {
         }
 
         // the gen-audio pipeline opens the response in the asked mode, after tool results the assistant turn opens right away
-        const std::string prompt = (turn_open ? user_footer : "") + assistant_header;
+        const common_chat_prompt prompt = concat({turn_open ? user_footer : common_chat_prompt(), assistant_header});
         server_control_response response;
         response.n_predict = max_output_tokens;
         if (resp.contains("max_output_tokens") && !parse_max_output_tokens(resp["max_output_tokens"], response.n_predict)) {
@@ -1029,7 +1058,15 @@ struct realtime_conversation {
                 break;
             }
             if (result->is_error()) {
-                send_error(json_value(result->to_json(), "message", std::string("server error")), "server_error");
+                const json res = result->to_json();
+                json error = {{"type", "server_error"}, {"code", nullptr}, {"message", json_value(res, "message", std::string("server error"))}, {"param", nullptr}};
+                // the size of a conversation that did not fit
+                for (const char * key : { "n_prompt_tokens", "n_ctx" }) {
+                    if (res.contains(key)) {
+                        error[key] = res.at(key);
+                    }
+                }
+                send_event({{"type", "error"}, {"error", error}});
                 break;
             }
             if (auto * res = dynamic_cast<server_task_result_realtime *>(result.get())) {
@@ -1114,6 +1151,7 @@ bool server_realtime_slot::decode(const llama_token * tokens, const float * rows
     const int32_t n_batch = llama_n_batch(ctx);
     // a full duplex model attends to a sliding window, its stream has no end
     if (!duplex && n_past + n >= n_ctx) {
+        n_needed = n_past + n;
         return fail("the conversation does not fit in the context", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
     }
     common_batch batch(ctx);
@@ -1172,6 +1210,10 @@ bool server_realtime_slot::response_start(const server_realtime_op & op) {
 
     if (gen.valid()) {
         // the gen-audio pipeline continues the conversation and follows the model's text/audio switching
+        if (!op.tokens.empty()) {
+            // the pipeline only takes text and would read the special tokens again
+            return fail("this model cannot keep special tokens in the response prompt as text", ERROR_TYPE_INVALID_REQUEST);
+        }
         mtmd_helper::gen_audio::inp inp;
         inp.set_prompt(op.text);
         inp.data.seq_id   = seq_id;
@@ -1205,7 +1247,7 @@ bool server_realtime_slot::response_start(const server_realtime_op & op) {
         const float * h = llama_get_embeddings_ith(ctx, -1);
         h_state.assign(h, h + llama_model_n_embd(model));
     } else {
-        const llama_tokens toks = common_tokenize(vocab, op.text, false, true);
+        const llama_tokens toks = op.tokens.empty() ? common_tokenize(vocab, op.text, false, true) : op.tokens;
         if (toks.empty()) {
             return fail("failed to start the response");
         }
@@ -1435,7 +1477,7 @@ bool server_realtime_slot::update() {
         switch (op.action) {
             case SERVER_CONTROL_ACTION_TEXT_APPEND:
                 {
-                    const llama_tokens toks = common_tokenize(vocab, op.text, false, true);
+                    const llama_tokens toks = op.tokens.empty() ? common_tokenize(vocab, op.text, false, true) : op.tokens;
                     if (!toks.empty() && !decode(toks.data(), nullptr, (int32_t) toks.size(), false)) {
                         return false;
                     }
