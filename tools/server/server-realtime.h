@@ -60,6 +60,7 @@ struct server_realtime_slot {
 
     std::string error;
     enum error_type error_type = ERROR_TYPE_SERVER;
+    int32_t n_needed = 0; // size of the conversation that did not fit, set with ERROR_TYPE_EXCEED_CONTEXT_SIZE
 
 private:
     llama_context *        ctx;

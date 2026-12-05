@@ -4391,7 +4391,8 @@ private:
                 return;
             }
             if (!slot.rt->update()) {
-                send_error(slot, slot.rt->error, slot.rt->error_type);
+                // a realtime task holds no tokens, the size comes from the conversation
+                send_error(slot.task->id, slot.rt->error, slot.rt->error_type, slot.rt->n_needed, slot.n_ctx);
                 slot.release();
                 return;
             }

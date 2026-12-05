@@ -413,3 +413,28 @@ def test_realtime_sleep():
         send_text(ws, "hello")
         send(ws, "response.create")
         assert recv_until(ws, "response.done")[-1]["response"]["status"] == "completed"
+
+
+#
+# context overflow
+#
+
+
+def recv_last(ws: Connection, *types: str) -> dict:
+    ev = recv(ws)
+    while ev["type"] not in ["error", *types]:
+        ev = recv(ws)
+    return ev
+
+
+def test_realtime_context_overflow():
+    server.start()
+    with ws_connect() as ws:
+        recv_until(ws, "session.created")
+        send_text(ws, "hello " * 2000)
+        error = recv_last(ws)["error"]
+        assert "does not fit" in error["message"]
+        assert error["n_ctx"] == server.n_ctx
+        assert error["n_prompt_tokens"] >= error["n_ctx"]
+    # the server is still there
+    assert server.make_request("GET", "/health").status_code == 200

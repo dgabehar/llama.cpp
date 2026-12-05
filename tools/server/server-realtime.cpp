@@ -1029,7 +1029,15 @@ struct realtime_conversation {
                 break;
             }
             if (result->is_error()) {
-                send_error(json_value(result->to_json(), "message", std::string("server error")), "server_error");
+                const json res = result->to_json();
+                json error = {{"type", "server_error"}, {"code", nullptr}, {"message", json_value(res, "message", std::string("server error"))}, {"param", nullptr}};
+                // the size of a conversation that did not fit
+                for (const char * key : { "n_prompt_tokens", "n_ctx" }) {
+                    if (res.contains(key)) {
+                        error[key] = res.at(key);
+                    }
+                }
+                send_event({{"type", "error"}, {"error", error}});
                 break;
             }
             if (auto * res = dynamic_cast<server_task_result_realtime *>(result.get())) {
@@ -1114,6 +1122,7 @@ bool server_realtime_slot::decode(const llama_token * tokens, const float * rows
     const int32_t n_batch = llama_n_batch(ctx);
     // a full duplex model attends to a sliding window, its stream has no end
     if (!duplex && n_past + n >= n_ctx) {
+        n_needed = n_past + n;
         return fail("the conversation does not fit in the context", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
     }
     common_batch batch(ctx);

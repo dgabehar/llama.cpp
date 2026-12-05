@@ -86,6 +86,12 @@ byte), and fails unless the content-only templates are exactly the three above;
 `test_tool_choice_none_suppresses_call_opener` checks the ban on the repo's gemma-4 vocab, and on a real Qwen vocab
 when `TEST_CHAT_QWEN_GGUF=<any Qwen3.5/3.8 gguf>` is set (vocab-only load).
 
+## Realtime context overflow (added 2026-12-04)
+
+- A realtime conversation that did not fit the context aborted the server (`GGML_ASSERT` in `send_error`: a realtime
+  task holds no tokens). The size now comes from `server_realtime_slot::n_needed`.
+- The realtime `error` event of a context overflow has `n_prompt_tokens` and `n_ctx`.
+
 ## Fleet patch maintenance (added 2026-09-15)
 
 Every fork-exclusive commit on `fleet-patches` is also mirrored to a
