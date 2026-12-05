@@ -160,8 +160,10 @@ re-derive the equivalent change against the new upstream code, `git am
 | 0126 | `c606a6d71` | fleet: record the Flash k-pool verification run |
 | 0127 | `a48836a5a` | fleet: fix fork patches broken without a conflict by the b12994 sync |
 | 0128 | `dd9dcae6f` | vulkan : fuse qwen4exp's SIGMOID -> SCALE -> hc_post chain again |
+| 0129 | `3ad1a3149` | server : fix abort on realtime context overflow |
+| 0130 | `ac3a8247b` | common, server : add --literal-input-tokens for request text |
 
-This mirror was regenerated on 2026-12-04 (128 patches;
+This mirror was regenerated on 2026-12-05 (130 patches;
 `BASE=c3e91d61a262592ee475a3f8fd4c48253a0e4432 TIP=HEAD EXCLUDE=38773736370e66abffbdb1af4805612055e87953`).
 `EXCLUDE` leaves out the old rebase-based lineage that the 349 to 353 patch mirrors also carried. 0123 and 0124 are
 upstream cherry-picks that are part of the new base (skip them in `git am`). 0128 is a cherry-pick of upstream PR
