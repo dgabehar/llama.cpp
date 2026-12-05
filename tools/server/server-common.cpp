@@ -1152,7 +1152,8 @@ server_tokens process_mtmd_prompt(
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        const std::vector<common_chat_prompt_part> & segments) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
@@ -1177,11 +1178,49 @@ server_tokens process_mtmd_prompt(
     };
     mtmd::input_chunks chunks(mtmd_input_chunks_init());
     auto bitmaps_c_ptr = bitmaps.c_ptr();
-    int32_t tokenized = mtmd_tokenize(mctx,
-                                      chunks.ptr.get(),
-                                      &inp_txt,
-                                      bitmaps_c_ptr.data(),
-                                      bitmaps_c_ptr.size());
+    int32_t tokenized;
+    if (segments.empty()) {
+        tokenized = mtmd_tokenize(mctx,
+                                  chunks.ptr.get(),
+                                  &inp_txt,
+                                  bitmaps_c_ptr.data(),
+                                  bitmaps_c_ptr.size());
+    } else {
+        // mtmd_tokenize_from_parts() does not read media markers, cut the segments at them
+        const std::string marker = get_media_marker();
+        std::vector<mtmd_input_text> texts;
+        std::vector<const mtmd_bitmap *> media; // one per part, nullptr for a text part
+        size_t n_media = 0;
+        for (const auto & segment : segments) {
+            for (size_t pos = 0;;) {
+                const size_t end = segment.text.find(marker, pos);
+                const size_t len = (end == std::string::npos ? segment.text.size() : end) - pos;
+                if (len > 0) {
+                    texts.push_back({ segment.text.data() + pos, len, false, !segment.is_input });
+                    media.push_back(nullptr);
+                }
+                if (end == std::string::npos) {
+                    break;
+                }
+                if (n_media == bitmaps_c_ptr.size()) {
+                    throw std::runtime_error("Failed to tokenize prompt: more media markers than media files");
+                }
+                media.push_back(bitmaps_c_ptr[n_media++]);
+                pos = end + marker.size();
+            }
+        }
+        if (n_media != bitmaps_c_ptr.size()) {
+            throw std::runtime_error("Failed to tokenize prompt: fewer media markers than media files");
+        }
+        std::vector<mtmd_input_part> parts;
+        std::vector<const mtmd_input_part *> part_ptrs;
+        parts.reserve(media.size());
+        for (size_t i = 0, i_text = 0; i < media.size(); i++) {
+            parts.push_back({ media[i] ? nullptr : &texts[i_text++], media[i] });
+            part_ptrs.push_back(&parts.back());
+        }
+        tokenized = mtmd_tokenize_joined_parts(mctx, chunks.ptr.get(), part_ptrs.data(), part_ptrs.size(), /* add_special */ true);
+    }
     if (tokenized != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
     }
@@ -1600,6 +1639,7 @@ json oaicompat_chat_params_parse(
     inputs.use_jinja              = opt.use_jinja;
     inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
     inputs.add_generation_prompt  = json_value(body, "add_generation_prompt", true);
+    inputs.literal_input_tokens   = opt.literal_input_tokens;
     inputs.continue_final_message = body.contains("continue_final_message") ?
         common_chat_continuation_parse(body.at("continue_final_message")) :
         COMMON_CHAT_CONTINUATION_NONE;
@@ -1692,6 +1732,23 @@ json oaicompat_chat_params_parse(
     }
     if (!out_session.no_empty_reply_open().empty()) {
         llama_params["no_empty_reply_open"] = out_session.no_empty_reply_open();
+    }
+
+    // the sampler parses these request texts and forces their tokens into the context
+    if (opt.literal_input_tokens) {
+        common_chat_prompt forced;
+        for (const char * key : { "reasoning_budget_message", "reasoning_budget_end_tag", "reasoning_budget_end_tags" }) {
+            // a string yields itself, an array or an object its values, as the sampler params parsing does
+            for (const auto & text : body.value(key, json())) {
+                if (text.is_string()) {
+                    forced.append(text.get<std::string>(), true);
+                    if (!common_chat_literal_segments(vocab, forced).empty()) {
+                        throw std::invalid_argument(std::string("--literal-input-tokens: \"") + key + "\" cannot hold special tokens");
+                    }
+                    forced = {};
+                }
+            }
+        }
     }
 
     // Reasoning budget: pass parameters through to sampling layer
@@ -2130,23 +2187,29 @@ llama_tokens format_prompt_infill(
     return embd_inp;
 }
 
-std::string format_rerank_template(
+common_chat_prompt format_rerank_template(
         const std::string & tmpl,
         const std::string & query,
         const std::string & doc) {
-    std::string prompt;
-    prompt.reserve(tmpl.size());
+    common_chat_prompt prompt;
+    std::string text; // of the template
+    auto insert = [&](const std::string & input) {
+        prompt.append(text);
+        text.clear();
+        prompt.append(input, true);
+    };
     for (size_t pos = 0; pos < tmpl.size();) {
         if (tmpl.compare(pos, 7, "{query}") == 0) {
-            prompt += query;
+            insert(query);
             pos += 7;
         } else if (tmpl.compare(pos, 10, "{document}") == 0) {
-            prompt += doc;
+            insert(doc);
             pos += 10;
         } else {
-            prompt += tmpl[pos++];
+            text += tmpl[pos++];
         }
     }
+    prompt.append(text);
     return prompt;
 }
 
@@ -2158,7 +2221,8 @@ server_tokens format_prompt_rerank(
         const std::string & doc,
         const std::vector<raw_buffer> & query_files,
         const std::vector<raw_buffer> & doc_files,
-        const mtmd_helper_init_opt & init_opt) {
+        const mtmd_helper_init_opt & init_opt,
+        bool literal_input_tokens) {
     server_tokens result = {};
 
     // media must be spliced through the mtmd pipeline
@@ -2179,10 +2243,16 @@ server_tokens format_prompt_rerank(
             d += get_media_marker();
         }
 
-        std::string prompt = format_rerank_template(rerank_prompt, q, d);
+        const common_chat_prompt prompt = format_rerank_template(rerank_prompt, q, d);
+        std::vector<common_chat_prompt_part> segments;
+        if (literal_input_tokens) {
+            segments = common_chat_literal_segments(vocab, prompt);
+        }
 
         if (query_files.empty() && doc_files.empty()) {
-            server_tokens tokens = tokenize_input_subprompt(vocab, mctx, prompt, false, true, init_opt);
+            server_tokens tokens = segments.empty() ?
+                tokenize_input_subprompt(vocab, mctx, prompt.str(), false, true, init_opt) :
+                server_tokens(common_chat_tokenize_segments(vocab, segments, false), false);
             result.push_back(tokens);
         } else {
             // process_mtmd_prompt returns a complete mtmd server_tokens; return it directly
@@ -2190,7 +2260,7 @@ server_tokens format_prompt_rerank(
             std::vector<raw_buffer> files;
             files.insert(files.end(), query_files.begin(), query_files.end());
             files.insert(files.end(), doc_files.begin(),   doc_files.end());
-            return process_mtmd_prompt(mctx, prompt, files, init_opt);
+            return process_mtmd_prompt(mctx, prompt.str(), files, init_opt, false, segments);
         }
     } else {
         if (!query_files.empty() || !doc_files.empty()) {

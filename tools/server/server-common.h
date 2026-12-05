@@ -338,7 +338,8 @@ server_tokens process_mtmd_prompt(
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                          const mtmd_helper_init_opt & init_opt,
-                                          bool is_placeholder = false);
+                                          bool is_placeholder = false,
+                                          const std::vector<common_chat_prompt_part> & segments = {}); // used instead of prompt if not empty
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
@@ -394,6 +395,7 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    bool literal_input_tokens = false;
 };
 
 // used by /completions endpoint
@@ -628,7 +630,8 @@ llama_tokens format_prompt_infill(
         const bool spm_infill,
         const llama_tokens & tokens_prompt);
 
-std::string format_rerank_template(
+// query and doc are the input parts of the result
+common_chat_prompt format_rerank_template(
         const std::string & tmpl,
         const std::string & query,
         const std::string & doc);
@@ -644,7 +647,8 @@ server_tokens format_prompt_rerank(
         const std::string & doc,
         const std::vector<raw_buffer> & query_files,
         const std::vector<raw_buffer> & doc_files,
-        const mtmd_helper_init_opt & init_opt);
+        const mtmd_helper_init_opt & init_opt,
+        bool literal_input_tokens = false);
 
 // simple implementation of a pipe
 // used for streaming data between threads

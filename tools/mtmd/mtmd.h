@@ -339,6 +339,13 @@ MTMD_API int32_t mtmd_tokenize(const mtmd_context * ctx,
                                const mtmd_bitmap * const * bitmaps,
                                size_t n_bitmaps);
 
+// fork: same as mtmd_tokenize_from_parts(), but text parts next to each other are cut from one text, no new space prefix between them
+MTMD_API int32_t mtmd_tokenize_joined_parts(const mtmd_context * ctx,
+                                            mtmd_input_chunks * output,
+                                            const mtmd_input_part * const * parts,
+                                            size_t n_parts,
+                                            bool add_special);
+
 // same as mtmd_tokenize(), but takes an array of mtmd_input_part
 // use cases:
 // - when you don't want to use media markers (they will be tokenized as normal text)

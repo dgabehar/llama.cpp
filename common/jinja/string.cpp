@@ -124,6 +124,14 @@ uint32_t string::common_mark() const {
     return mark;
 }
 
+uint32_t string::any_mark() const {
+    uint32_t mark = 0;
+    for (const auto & part : parts) {
+        mark |= part.mark;
+    }
+    return mark;
+}
+
 bool string::is_uppercase() const {
     for (const auto & part : parts) {
         if (!part.is_uppercase()) {
@@ -156,12 +164,70 @@ string & string::append(const string & other) {
     return *this;
 }
 
+string string::substr(size_t pos, size_t n) const {
+    const size_t end = n > std::string::npos - pos ? std::string::npos : pos + n;
+    string out;
+    size_t offset = 0;
+    for (const auto & part : parts) {
+        const size_t from = std::max(offset, pos);
+        const size_t to   = std::min(offset + part.val.size(), end);
+        if (from < to) {
+            out.parts.push_back({part.mark, part.val.substr(from - offset, to - from)});
+        }
+        offset += part.val.size();
+    }
+    if (out.parts.empty()) {
+        out.parts.push_back({common_mark(), ""});
+    }
+    return out;
+}
+
+string string::select(const std::vector<size_t> & positions) const {
+    std::string bytes;
+    std::vector<uint32_t> marks;
+    for (const auto & part : parts) {
+        bytes += part.val;
+        marks.insert(marks.end(), part.val.size(), part.mark);
+    }
+    string out;
+    for (const size_t pos : positions) {
+        if (out.parts.empty() || out.parts.back().mark != marks[pos]) {
+            out.parts.push_back({marks[pos], ""});
+        }
+        out.parts.back().val += bytes[pos];
+    }
+    if (out.parts.empty()) {
+        out.parts.push_back({common_mark(), ""});
+    }
+    return out;
+}
+
+void string::merge_parts() {
+    std::vector<string_part> out;
+    for (auto & part : parts) {
+        if (!out.empty() && out.back().mark == part.mark) {
+            out.back().val += part.val;
+        } else if (!part.val.empty() || parts.size() == 1) {
+            out.push_back(std::move(part));
+        }
+    }
+    if (out.empty()) {
+        out.push_back({0, ""});
+    }
+    parts = std::move(out);
+}
+
 // in-place transformation
 
 using transform_fn = std::function<std::string(const std::string&)>;
 static string apply_transform(string & self, const transform_fn & fn) {
+    // transform the whole string, a word can span parts, the transforms keep the length
+    const std::string out = fn(self.str());
+    size_t pos = 0;
     for (auto & part : self.parts) {
-        part.val = fn(part.val);
+        const size_t n = part.val.size();
+        part.val = out.substr(pos, n);
+        pos += n;
     }
     return self;
 }
@@ -189,23 +255,6 @@ string string::capitalize() {
         return res;
     });
 }
-string string::titlecase() {
-    return apply_transform(*this, [](const std::string & s) {
-        std::string res = s;
-        bool capitalize_next = true;
-        for (char &c : res) {
-            if (isspace(static_cast<unsigned char>(c))) {
-                capitalize_next = true;
-            } else if (capitalize_next) {
-                c = ::toupper(static_cast<unsigned char>(c));
-                capitalize_next = false;
-            } else {
-                c = ::tolower(static_cast<unsigned char>(c));
-            }
-        }
-        return res;
-    });
-}
 // mirrors Python str.isspace() (CPython Py_UNICODE_ISSPACE)
 static bool is_unicode_whitespace(uint32_t cp) {
     return (cp >= 0x0009 && cp <= 0x000D) ||
@@ -219,6 +268,29 @@ static bool is_unicode_whitespace(uint32_t cp) {
            cp == 0x202F ||
            cp == 0x205F ||
            cp == 0x3000;
+}
+
+// words start as in the Python Jinja title filter: after white space or one of -({[<
+string string::titlecase() {
+    return apply_transform(*this, [](const std::string & s) {
+        std::string res = s;
+        bool capitalize_next = true;
+        for (size_t pos = 0; pos < s.size();) {
+            const auto parsed = common_parse_utf8_codepoint(s, pos);
+            const bool valid  = parsed.status == utf8_parse_result::SUCCESS;
+            const uint32_t cp = valid ? parsed.codepoint : 0;
+            if (is_unicode_whitespace(cp) || cp == '-' || cp == '(' || cp == '{' || cp == '[' || cp == '<') {
+                capitalize_next = true;
+            } else {
+                // only ASCII letters have a case here
+                const unsigned char c = s[pos];
+                res[pos] = capitalize_next ? ::toupper(c) : ::tolower(c);
+                capitalize_next = false;
+            }
+            pos += valid ? parsed.bytes_consumed : 1;
+        }
+        return res;
+    });
 }
 
 static std::vector<uint32_t> decode_utf8_cpts(std::string_view s) {

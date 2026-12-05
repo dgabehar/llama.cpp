@@ -41,6 +41,7 @@ struct server_realtime_op {
     std::string             text;
     std::vector<float>      audio;
     server_control_response response;
+    llama_tokens            tokens; // tokens of text, if it holds input that stays text
 };
 
 // the conversation of a slot that holds a realtime session (SERVER_TASK_TYPE_REALTIME), it runs on the server thread

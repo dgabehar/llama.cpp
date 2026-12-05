@@ -387,7 +387,9 @@ static void exec_call_args(context & ctx, const statements & arg_stmts, func_arg
                 if (!is_val<value_string>(pair.first)) {
                     throw std::runtime_error("Keyword argument key must be a string, got " + pair.first->type());
                 }
-                args.push_back(mk_val<value_kwarg>(pair.first->as_string().str(), pair.second));
+                auto kwarg = mk_val<value_kwarg>(pair.first->as_string().str(), pair.second);
+                kwarg->key_val = pair.first;
+                args.push_back(kwarg);
             }
         } else {
             if (!is_val<value_array>(val)) {
@@ -568,9 +570,7 @@ value for_statement::execute_impl(context & ctx) const {
         std::vector<value> chars;
         chars.reserve(str_val->val_str.length());
         for (size_t i = 0; i < str_val->val_str.length(); ++i) {
-            if (auto byte = str_val->val_str.byte_at(i)) {
-                chars.push_back(mk_val<value_string>(std::string(1, *byte)));
-            }
+            chars.push_back(mk_val<value_string>(str_val->val_str.substr(i, 1)));
         }
         iterable_val = mk_val<value_array>(std::move(chars));
     }
@@ -996,10 +996,7 @@ value member_expression::execute_impl(context & ctx) const {
                         : -1;
                 }
                 if (index >= 0 && static_cast<uint64_t>(index) < len) {
-                    const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
-                    if (byte) {
-                        val = mk_val<value_string>(std::string(1, *byte));
-                    }
+                    val = mk_val<value_string>(str->val_str.substr(static_cast<size_t>(index), 1));
                 }
             }
 

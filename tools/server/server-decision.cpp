@@ -33,6 +33,42 @@ static std::string decision_meta_str(const llama_model * model, const std::strin
 }
 
 //
+// prompt rendering and tokenization
+//
+
+common_chat_prompt server_decision_context::run_template(const json & inp) const {
+    jinja::context ctx(tmpl->source());
+    jinja::global_from_json(ctx, inp, literal_input_tokens);
+    jinja::runtime runtime(ctx);
+    const jinja::value results = runtime.execute(tmpl->prog);
+    common_chat_prompt prompt;
+    for (const auto & part : jinja::runtime::gather_string_parts(results)->as_string().parts) {
+        prompt.append(part.val, part.is_input());
+    }
+    return prompt;
+}
+
+llama_tokens server_decision_context::tokenize(const common_chat_prompt & prompt) const {
+    const auto segments = common_chat_literal_segments(vocab, prompt);
+    return segments.empty() ? common_tokenize(vocab, prompt.str(), false, true) : common_chat_tokenize_segments(vocab, segments, false);
+}
+
+server_tokens server_decision_context::tokenize_mtmd(mtmd_context * mctx, const common_chat_prompt & prompt, const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt) const {
+    return process_mtmd_prompt(mctx, prompt.str(), files, init_opt, false, common_chat_literal_segments(vocab, prompt));
+}
+
+// string_split() that keeps the origin of the pieces
+static std::vector<common_chat_prompt> decision_split(const common_chat_prompt & prompt, const std::string & sep) {
+    std::vector<common_chat_prompt> pieces;
+    size_t pos = 0;
+    for (const auto & piece : string_split(prompt.str(), sep)) {
+        pieces.push_back(prompt.substr(pos, piece.size()));
+        pos += piece.size() + sep.size();
+    }
+    return pieces;
+}
+
+//
 // model-specific setup
 //
 
@@ -1132,7 +1168,7 @@ json server_decision_context::render_options(const server_decision_question & qu
     return options;
 }
 
-std::string server_decision_context::render(
+common_chat_prompt server_decision_context::render(
         const json & state,
         const std::vector<server_decision_question> & questions,
         const server_decision_question & question,
@@ -1214,11 +1250,7 @@ std::string server_decision_context::render(
         inp["instructions"] = get_media_marker();
     }
 
-    jinja::context ctx(tmpl->source());
-    jinja::global_from_json(ctx, inp, false);
-    jinja::runtime runtime(ctx);
-    const jinja::value results = runtime.execute(tmpl->prog);
-    return jinja::runtime::gather_string_parts(results)->as_string().str();
+    return run_template(inp);
 }
 
 void server_decision_context::fill_task(
@@ -1240,10 +1272,10 @@ void server_decision_context::fill_task(
         return;
     }
 
-    const std::string prompt = render(state, questions, question, variant, files.size());
+    const common_chat_prompt prompt = render(state, questions, question, variant, files.size());
 
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
-        task.tokens          = process_mtmd_prompt(mctx, prompt, files, init_opt);
+        task.tokens          = tokenize_mtmd(mctx, prompt, files, init_opt);
         task.decision.pooled = true;
         return;
     }
@@ -1276,12 +1308,12 @@ void server_decision_context::fill_task(
             // the d1 reference sees the frames of a video, not its soundtrack
             mtmd_helper_init_opt opt = init_opt;
             opt.video_params.no_soundtrack = is_lfm3_d1();
-            task.tokens = process_mtmd_prompt(mctx, prompt, media, opt);
+            task.tokens = tokenize_mtmd(mctx, prompt, media, opt);
             return;
         }
     }
 
-    llama_tokens tokens = common_tokenize(vocab, prompt, false, true);
+    llama_tokens tokens = tokenize(prompt);
     if (type == COMMON_DECISION_TYPE_LAYA) {
         fill_task_laya(tokens, question, task);
     }
@@ -1392,9 +1424,8 @@ void server_decision_context::fill_task_d1omni(
     }
     const size_t n_media = media.size();
 
-    const std::string prompt = render(state, questions, question, variant, files.size(), is_audio);
-    std::vector<std::string> pieces = string_split(prompt, D1OMNI_SEP);
-    if (pieces.empty() || pieces[0] != markers) {
+    const std::vector<common_chat_prompt> pieces = decision_split(render(state, questions, question, variant, files.size(), is_audio), D1OMNI_SEP);
+    if (pieces.empty() || pieces[0].str() != markers) {
         throw invalid;
     }
 
@@ -1417,21 +1448,22 @@ void server_decision_context::fill_task_d1omni(
     llama_tokens tail;  // after the state
     bool has_state = false;
     for (size_t i_piece = 1; i_piece < pieces.size(); i_piece++) {
-        std::string piece = pieces[i_piece];
+        common_chat_prompt piece = pieces[i_piece];
+        const std::string text = piece.str();
         int64_t n_piece_max = -1;
         bool is_state = false;
-        if (string_starts_with(piece, D1OMNI_MARK_STATE)) {
+        if (string_starts_with(text, D1OMNI_MARK_STATE)) {
             piece    = piece.substr(D1OMNI_MARK_STATE.size());
             is_state = true;
-        } else if (string_starts_with(piece, D1OMNI_MARK_QUESTION)) {
+        } else if (string_starts_with(text, D1OMNI_MARK_QUESTION)) {
             piece = piece.substr(D1OMNI_MARK_QUESTION.size());
             n_piece_max = n_question_max;
-        } else if (string_starts_with(piece, D1OMNI_MARK_OPTION)) {
+        } else if (string_starts_with(text, D1OMNI_MARK_OPTION)) {
             piece = piece.substr(D1OMNI_MARK_OPTION.size());
             n_piece_max = n_option_max;
         }
 
-        llama_tokens tokens = common_tokenize(vocab, piece, false, true);
+        llama_tokens tokens = tokenize(piece);
         if (n_piece_max >= 0 && (int64_t) tokens.size() > n_piece_max) {
             tokens.resize(n_piece_max);
         }
@@ -1516,8 +1548,8 @@ void server_decision_context::fill_task_set(
         head += get_media_marker();
     }
     auto suffix = [&](const server_decision_question & question) {
-        const std::string lone = render(json(), questions, question, 0, files.size());
-        if (!string_starts_with(lone, head)) {
+        const common_chat_prompt lone = render(json(), questions, question, 0, files.size());
+        if (!string_starts_with(lone.str(), head)) {
             throw std::runtime_error("unexpected layout of the decision prompt");
         }
         return lone.substr(head.size());
@@ -1525,7 +1557,7 @@ void server_decision_context::fill_task_set(
 
     // the first question is its lone prompt
     fill_task(state, questions, questions[0], 0, files, mctx, init_opt, task);
-    const size_t n_first = common_tokenize(vocab, suffix(questions[0]), false, true).size();
+    const size_t n_first = tokenize(suffix(questions[0])).size();
     if (n_first >= task.tokens.size()) {
         throw std::runtime_error("unexpected layout of the decision prompt");
     }
@@ -1534,8 +1566,12 @@ void server_decision_context::fill_task_set(
     task.decision.label_pos.assign(task.decision.label_groups.size(), task.tokens.size() - 1);
 
     for (size_t k = 1; k < questions.size(); k++) {
-        const std::string text = (state.is_null() ? "" : D1_HEADER) + suffix(questions[k]);
-        for (const llama_token token : common_tokenize(vocab, text, false, true)) {
+        common_chat_prompt text;
+        text.append(state.is_null() ? "" : D1_HEADER);
+        for (const auto & part : suffix(questions[k]).parts) {
+            text.append(part.text, part.is_input);
+        }
+        for (const llama_token token : tokenize(text)) {
             task.tokens.push_back(token);
             task.decision.attn_scope.push_back(k + 1);
         }
@@ -1604,38 +1640,35 @@ void server_decision_context::fill_task_joint(
     inp["mark_question"] = CLEF_MARK_QUESTION;
     inp["mark_option"]   = CLEF_MARK_OPTION;
 
-    jinja::context ctx(tmpl->source());
-    jinja::global_from_json(ctx, inp, false);
-    jinja::runtime runtime(ctx);
-    const jinja::value results = runtime.execute(tmpl->prog);
-    const std::string prompt   = jinja::runtime::gather_string_parts(results)->as_string().str();
-
     const auto invalid = std::runtime_error("unexpected layout of the decision prompt");
 
     // the model was trained with the pieces tokenized one by one
-    const std::vector<std::string> pieces = string_split(prompt, CLEF_SEP);
+    const std::vector<common_chat_prompt> pieces = decision_split(run_template(inp), CLEF_SEP);
     size_t i_piece = 0;
 
     task.tokens = server_tokens(llama_tokens(), false);
     if (!media.empty()) {
         // the text before the images is tokenized with them, a vision token separates the pieces anyway
-        std::string head;
-        while (i_piece < pieces.size() && head.find(get_media_marker()) == std::string::npos) {
-            head += pieces[i_piece++];
+        common_chat_prompt head;
+        while (i_piece < pieces.size() && head.str().find(get_media_marker()) == std::string::npos) {
+            for (const auto & part : pieces[i_piece++].parts) {
+                head.append(part.text, part.is_input);
+            }
         }
-        if (head.find(get_media_marker()) == std::string::npos || head.find(CLEF_MARKER) != std::string::npos) {
+        if (head.str().find(get_media_marker()) == std::string::npos || head.str().find(CLEF_MARKER) != std::string::npos) {
             throw invalid;
         }
-        task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
+        task.tokens = tokenize_mtmd(mctx, head, media, init_opt);
         task.decision.span.resize(task.tokens.size(), 0);
     }
 
     size_t i_question = 0;
     size_t n_scores   = 0;
     for (; i_piece < pieces.size(); i_piece++) {
-        std::string piece = pieces[i_piece];
+        common_chat_prompt piece = pieces[i_piece];
+        const std::string text = piece.str();
         int32_t type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
-        if (string_starts_with(piece, CLEF_MARK_QUESTION)) {
+        if (string_starts_with(text, CLEF_MARK_QUESTION)) {
             piece = piece.substr(CLEF_MARK_QUESTION.size());
             if (i_question >= questions.size()) {
                 throw invalid;
@@ -1645,13 +1678,13 @@ void server_decision_context::fill_task_joint(
                 case SERVER_DECISION_QUESTION_CHOICE: type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
                 case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
             }
-        } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
+        } else if (string_starts_with(text, CLEF_MARK_OPTION)) {
             piece = piece.substr(CLEF_MARK_OPTION.size());
             type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
             n_scores++;
         }
 
-        const llama_tokens piece_tokens = common_tokenize(vocab, piece, false, true);
+        const llama_tokens piece_tokens = tokenize(piece);
         if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
             throw std::invalid_argument("the instructions and the options of a question must not be empty");
         }

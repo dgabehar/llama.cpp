@@ -658,7 +658,7 @@ static void test_rerank_template(testing & t) {
         {"empty template", "", "query", "doc", ""},
     };
     for (const auto & test : cases) {
-        t.assert_equal(test.name, test.expected, format_rerank_template(test.tmpl, test.query, test.doc));
+        t.assert_equal(test.name, test.expected, format_rerank_template(test.tmpl, test.query, test.doc).str());
     }
 }
 

@@ -1691,6 +1691,7 @@ struct mtmd_tokenizer {
     std::string input_text; // note: can contain null bytes; do not use c_str()
     bool add_special;
     bool parse_special;
+    bool joined = false; // adjacent text parts are cut from one text
     const llama_vocab * vocab;
 
     using part = mtmd_internal_part;
@@ -1848,7 +1849,8 @@ struct mtmd_tokenizer {
         auto merged_bitmaps = mtmd_group_mergeable_bitmaps(parts, n_merge_frames);
 
         size_t i_bm = 0;
-        for (const auto & p : parts) {
+        for (size_t i_part = 0; i_part < parts.size(); i_part++) {
+            const auto & p = parts[i_part];
             if (p.bitmap != nullptr) {
                 if (i_bm >= merged_bitmaps.size()) {
                     LOG_ERR("%s: error: number of bitmaps (%zu) does not match number of markers (%zu)\n",
@@ -1861,7 +1863,13 @@ struct mtmd_tokenizer {
                     return res;
                 }
             } else {
-                add_text(p.text, p.parse_special);
+                const bool continues = joined && i_part > 0 && parts[i_part - 1].bitmap == nullptr &&
+                                       !cur.entries.empty() && cur.entries.back().type == MTMD_INPUT_CHUNK_TYPE_TEXT;
+                if (continues) {
+                    add_text_part(p.text, p.parse_special);
+                } else {
+                    add_text(p.text, p.parse_special);
+                }
             }
         }
 
@@ -1907,6 +1915,23 @@ struct mtmd_tokenizer {
         }
         LOG_DBG("%s: %s\n", __func__, txt.c_str());
         auto tokens = mtmd_tokenize_text_internal(vocab, txt, /* add_special */ false, parse_special);
+        add_text(tokens);
+    }
+
+    // text that goes on after the last token of the current text chunk
+    void add_text_part(const std::string & txt, bool parse_special) {
+        const auto attr = llama_vocab_get_attr(vocab, cur.entries.back().tokens_text.back());
+        const bool after_special = attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN);
+        std::vector<llama_token> tokens(txt.size() + 2);
+        int n = llama_tokenize_part(vocab, txt.data(), txt.size(), tokens.data(), tokens.size(), parse_special, after_special);
+        if (n < 0 && n != std::numeric_limits<int32_t>::min()) {
+            tokens.resize(-n);
+            n = llama_tokenize_part(vocab, txt.data(), txt.size(), tokens.data(), tokens.size(), parse_special, after_special);
+        }
+        if (n < 0) {
+            throw std::runtime_error("Tokenization failed");
+        }
+        tokens.resize(n);
         add_text(tokens);
     }
 
@@ -2564,11 +2589,12 @@ int32_t mtmd_tokenize(const mtmd_context * ctx,
     }
 }
 
-int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
+static int32_t tokenize_parts_impl(const mtmd_context * ctx,
             mtmd_input_chunks * output,
             const mtmd_input_part * const * parts,
             size_t n_parts,
-            bool add_special) {
+            bool add_special,
+            bool joined) {
     for (size_t i = 0; i < n_parts; i++) {
         if ((parts[i]->text == nullptr) == (parts[i]->bitmap == nullptr)) {
             LOG_ERR("%s: part %zu must have either text or bitmap set, not both\n", __func__, i);
@@ -2581,11 +2607,28 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
     try {
         mtmd_tokenizer tokenizer(ctx, parts, n_parts, add_special);
+        tokenizer.joined = joined;
         return tokenizer.tokenize(output);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 2;
     }
+}
+
+int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
+            mtmd_input_chunks * output,
+            const mtmd_input_part * const * parts,
+            size_t n_parts,
+            bool add_special) {
+    return tokenize_parts_impl(ctx, output, parts, n_parts, add_special, false);
+}
+
+int32_t mtmd_tokenize_joined_parts(const mtmd_context * ctx,
+            mtmd_input_chunks * output,
+            const mtmd_input_part * const * parts,
+            size_t n_parts,
+            bool add_special) {
+    return tokenize_parts_impl(ctx, output, parts, n_parts, add_special, true);
 }
 
 static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
