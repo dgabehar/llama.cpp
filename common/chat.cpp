@@ -1202,6 +1202,72 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
     throw std::runtime_error("Unknown reasoning format: " + format);
 }
 
+static_assert(COMMON_CHAT_MARK_INPUT == jinja::MARK_INPUT, "bit 0 must be the jinja input mark");
+
+// distinct texts of the media_marker parts
+// the caller must use a marker that user text cannot contain, e.g. a random string for each request
+static std::vector<std::string> chat_collect_media_markers(const std::vector<common_chat_msg> & msgs) {
+    std::vector<std::string> markers;
+    for (const auto & msg : msgs) {
+        for (const auto & part : msg.content_parts) {
+            if (part.type == "media_marker" && std::find(markers.begin(), markers.end(), part.text) == markers.end()) {
+                markers.push_back(part.text);
+            }
+        }
+    }
+    return markers;
+}
+
+// split text at each marker, the marker gets COMMON_CHAT_MARK_MEDIA
+static void chat_split_media_markers(const std::string & text, uint32_t mark, const std::vector<std::string> & markers,
+                                     const std::function<void(std::string, uint32_t)> & out) {
+    size_t start = 0;
+    while (true) {
+        size_t pos = std::string::npos;
+        const std::string * hit = nullptr;
+        for (const auto & m : markers) {
+            const size_t p = text.find(m, start);
+            if (p < pos) {
+                pos = p;
+                hit = &m;
+            }
+        }
+        if (hit == nullptr) {
+            break;
+        }
+        if (pos > start) {
+            out(text.substr(start, pos - start), mark);
+        }
+        out(*hit, mark | COMMON_CHAT_MARK_INPUT | COMMON_CHAT_MARK_MEDIA);
+        start = pos + hit->size();
+    }
+    // start == 0: no marker, keep the part as-is (even if empty)
+    if (start == 0 || start < text.size()) {
+        out(text.substr(start), mark);
+    }
+}
+
+static void chat_mark_media(const jinja::value & val, const std::vector<std::string> & markers) {
+    if (jinja::is_val<jinja::value_string>(val)) {
+        auto & str = std::static_pointer_cast<jinja::value_string_t>(val)->val_str;
+        std::vector<jinja::string_part> parts;
+        for (const auto & part : str.parts) {
+            chat_split_media_markers(part.val, part.mark, markers, [&](std::string text, uint32_t mark) {
+                parts.push_back({ mark, std::move(text) });
+            });
+        }
+        str.parts = std::move(parts);
+    } else if (jinja::is_val<jinja::value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            chat_mark_media(item, markers);
+        }
+    } else if (jinja::is_val<jinja::value_object>(val)) {
+        for (const auto & kv : val->as_ordered_object()) {
+            chat_mark_media(kv.second, markers);
+        }
+    }
+}
+
 common_chat_prompt common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
@@ -1247,6 +1313,9 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
+    if (!inputs.media_markers.empty()) {
+        chat_mark_media(ctx.get_val("messages"), inputs.media_markers);
+    }
 
     // bos/eos come from the model, not from the user
     ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
@@ -1259,19 +1328,19 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 
     common_chat_prompt result;
     for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.is_input()});
+        result.parts.push_back({std::move(part.val), part.mark});
     }
 
     // TODO: improve this later
     if (inputs.add_bos && !result.parts.empty()) {
         auto & first = result.parts.front();
-        if (!first.is_input && string_starts_with(first.text, tmpl.bos_token())) {
+        if (!first.is_input() && string_starts_with(first.text, tmpl.bos_token())) {
             first.text.erase(0, tmpl.bos_token().size());
         }
     }
     if (inputs.add_eos && !result.parts.empty()) {
         auto & last = result.parts.back();
-        if (!last.is_input && string_ends_with(last.text, tmpl.eos_token())) {
+        if (!last.is_input() && string_ends_with(last.text, tmpl.eos_token())) {
             last.text.resize(last.text.size() - tmpl.eos_token().size());
         }
     }
@@ -1702,6 +1771,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::trim_all_content(trimmed_messages);
         messages_to_render = &trimmed_messages;
     }
+    params.media_markers = chat_collect_media_markers(*messages_to_render);
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
@@ -1844,6 +1914,8 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     std::vector<llama_chat_message> chat;
     std::vector<std::string>        contents;
 
+    const std::vector<std::string> media_markers = chat_collect_media_markers(inputs.messages);
+
     for (const auto & msg : inputs.messages) {
         auto content = msg.content;
         for (const auto & part : msg.content_parts) {
@@ -1894,7 +1966,13 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     }
 
     common_chat_params params;
-    params.prompt = common_chat_prompt(std::string(buf.data(), res));
+    if (media_markers.empty()) {
+        params.prompt = common_chat_prompt(std::string(buf.data(), res));
+    } else {
+        chat_split_media_markers(std::string(buf.data(), res), 0, media_markers, [&](std::string text, uint32_t mark) {
+            params.prompt.parts.push_back({ std::move(text), mark });
+        });
+    }
     if (!inputs.json_schema.empty()) {
         params.grammar = json_schema_to_grammar(json::parse(inputs.json_schema));
     } else {
@@ -1927,7 +2005,7 @@ static void mark_continued_message(const common_chat_templates * tmpls, const co
             const size_t r    = part.text.find(REASONING, pos);
             const size_t c    = part.text.find(CONTENT, pos);
             const size_t next = std::min(r, c);
-            prompt.append(part.text.substr(pos, next == std::string::npos ? next : next - pos), part.is_input);
+            prompt.append(part.text.substr(pos, next == std::string::npos ? next : next - pos), part.mark);
             if (next == std::string::npos) {
                 break;
             }
@@ -1973,11 +2051,11 @@ std::vector<common_chat_prompt_part> common_chat_literal_segments(const llama_vo
     // a special token can be cut by an empty template part, join the neighbours of the same origin first
     common_chat_prompt joined;
     for (const auto & part : prompt.parts) {
-        joined.append(part.text, part.is_input);
+        joined.append(part.text, part.is_input() ? COMMON_CHAT_MARK_INPUT : 0);
     }
     for (const auto & part : joined.parts) {
         bool literal = false;
-        if (part.is_input) {
+        if (part.is_input()) {
             const auto parsed = common_tokenize(vocab, part.text, false, true);
             // only control and unknown tokens depend on parse_special, tokenize again only if there is one
             const bool has_special = std::any_of(parsed.begin(), parsed.end(), [&](llama_token id) {
@@ -1987,10 +2065,10 @@ std::vector<common_chat_prompt_part> common_chat_literal_segments(const llama_vo
         }
         found = found || literal;
         // keep the other parts joined, so the tokens around the joins do not change
-        if (!segments.empty() && segments.back().is_input == literal) {
+        if (!segments.empty() && segments.back().is_input() == literal) {
             segments.back().text += part.text;
         } else {
-            segments.push_back({ part.text, literal });
+            segments.push_back({ part.text, literal ? COMMON_CHAT_MARK_INPUT : 0 });
         }
     }
     if (!found) {
@@ -2008,15 +2086,15 @@ std::vector<llama_token> common_chat_tokenize_segments(const llama_vocab * vocab
         const auto & segment = segments[i];
         std::vector<llama_token> tokens;
         if (i == 0 && !continues) {
-            tokens = common_tokenize(vocab, segment.text, false, !segment.is_input);
+            tokens = common_tokenize(vocab, segment.text, false, !segment.is_input());
         } else {
             const bool after_special = !result.empty() &&
                 (llama_vocab_get_attr(vocab, result.back()) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN));
             tokens.resize(segment.text.size() + 2);
-            int n = llama_tokenize_part(vocab, segment.text.data(), segment.text.size(), tokens.data(), tokens.size(), !segment.is_input, after_special);
+            int n = llama_tokenize_part(vocab, segment.text.data(), segment.text.size(), tokens.data(), tokens.size(), !segment.is_input(), after_special);
             if (n < 0 && n != std::numeric_limits<int32_t>::min()) {
                 tokens.resize(-n);
-                n = llama_tokenize_part(vocab, segment.text.data(), segment.text.size(), tokens.data(), tokens.size(), !segment.is_input, after_special);
+                n = llama_tokenize_part(vocab, segment.text.data(), segment.text.size(), tokens.data(), tokens.size(), !segment.is_input(), after_special);
             }
             if (n < 0) {
                 throw std::runtime_error("Tokenization failed");
@@ -2055,27 +2133,27 @@ common_chat_prompt common_chat_prompt::substr(size_t pos, size_t n) const {
         const size_t from = std::max(pos, start);
         const size_t to   = std::min(end, start + part.text.size());
         if (from < to) {
-            out.append(part.text.substr(from - start, to - from), part.is_input);
+            out.append(part.text.substr(from - start, to - from), part.mark);
         }
         start += part.text.size();
     }
     return out;
 }
 
-void common_chat_prompt::append(const std::string & text, bool is_input) {
+void common_chat_prompt::append(const std::string & text, uint32_t mark) {
     if (text.empty()) {
         return;
     }
-    if (!parts.empty() && parts.back().is_input == is_input) {
+    if (!parts.empty() && parts.back().mark == mark) {
         parts.back().text += text;
     } else {
-        parts.push_back({text, is_input});
+        parts.push_back({text, mark});
     }
 }
 
 void common_chat_prompt::replace_last(const std::string & from, const std::string & to) {
     for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
-        if (it->is_input) {
+        if (it->is_input()) {
             continue;
         }
         size_t pos = it->text.rfind(from);
@@ -2328,6 +2406,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     generation_prompt_text = applied.generation_prompt;
     thinking_start         = std::move(applied.thinking_start_tag);
     thinking_ends          = std::move(applied.thinking_end_tags);
+    media_marker_text      = params.media_marker;
 
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;

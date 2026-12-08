@@ -1569,7 +1569,7 @@ void server_decision_context::fill_task_set(
         common_chat_prompt text;
         text.append(state.is_null() ? "" : D1_HEADER);
         for (const auto & part : suffix(questions[k]).parts) {
-            text.append(part.text, part.is_input);
+            text.append(part.text, part.mark);
         }
         for (const llama_token token : tokenize(text)) {
             task.tokens.push_back(token);
@@ -1652,7 +1652,7 @@ void server_decision_context::fill_task_joint(
         common_chat_prompt head;
         while (i_piece < pieces.size() && head.str().find(get_media_marker()) == std::string::npos) {
             for (const auto & part : pieces[i_piece++].parts) {
-                head.append(part.text, part.is_input);
+                head.append(part.text, part.mark);
             }
         }
         if (head.str().find(get_media_marker()) == std::string::npos || head.str().find(CLEF_MARKER) != std::string::npos) {

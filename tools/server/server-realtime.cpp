@@ -305,7 +305,7 @@ struct realtime_conversation {
         common_chat_prompt out;
         for (const auto & prompt : prompts) {
             for (const auto & part : prompt.parts) {
-                out.append(part.text, part.is_input);
+                out.append(part.text, part.mark);
             }
         }
         return out;
