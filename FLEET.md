@@ -21,7 +21,7 @@ below). The old `.github/workflows/sync-with-upstream.yml` (weekly rebase + forc
 `sync-fleet-patches.yml` was removed on 2026-10-08 (mirror patch 0090) -- a rebase + force-push would
 clobber the merge history. `fleet-patches/regenerate.sh` needs `BASE=<last merged upstream sha>
 TIP=origin/fleet-patches EXCLUDE=<old pre-landing tip>` on this branch (see the script header):
-`BASE=c3e91d61a262592ee475a3f8fd4c48253a0e4432` (BASE = the upstream commit last merged; 2026-12-04 sync). The 2026-11-04 and 2026-11-10 mirrors (345 and 347 patches) were generated *without* `EXCLUDE`; with `EXCLUDE=38773736370e66abffbdb1af4805612055e87953` the old pre-landing lineage is left out and the mirror shrinks to ~120 patches.
+`BASE=0a59041a37667478c8dd35f5b37ed264455372ef` (BASE = the upstream commit last merged; 2026-12-08 sync). The 2026-11-04 and 2026-11-10 mirrors (345 and 347 patches) were generated *without* `EXCLUDE`; with `EXCLUDE=38773736370e66abffbdb1af4805612055e87953` the old pre-landing lineage is left out and the mirror shrinks to ~120 patches.
 
 ## K2 fixes after the adoption (added 2026-10-08)
 
@@ -181,6 +181,44 @@ build that always rebuilds). Perplexity and speculative parity match. Fleet spec
 at 140K 15.1% to 4.6% (the bench did not reproduce the 43% production idle). Save/restore text differs from live text in
 the deployed build too. The 2 active slot throughput gate failed as written, but the control build also varies run to run.
 Numbers: home-infrastructure `TRACK-vulkan-amd-stats.md`.
+
+## Upstream sync 2026-12-08 (merged upstream `0a59041a3` = b13457, added 2026-12-08)
+
+Branch `upstream-sync-2026-12-08`: `git merge upstream/master` into `fleet-patches` @ `5904bff61` (118 upstream commits
+since `c3e91d61a`; merge commit, no rebase). Rollback anchor: tag `pre-merge-2026-12-08`. Brings for Qwen4:
+#33778 (MTP hidden state normalized over the full hc*n_embd width, the GGUF stores it flat so no re-conversion;
+upstream reports better draft acceptance), #33702 (MTP projection as one matmul), #33853 (fused QKV), #34101 (context
+checkpoints thinned by the min-step spacing on hybrid models), #33777 (slot prompt cleared after a failed decode),
+#33948 (single Anthropic text blocks normalized for prompt caching), #33800 and #33267 (Vulkan vision encoder on
+RDNA3/4, flash attention split_k).
+
+**Conflicts (4 files, resolved against upstream's new structure):**
+- `common/chat.cpp`, `chat.h`: `common_chat_prompt_part` has a `mark` bitmask (`COMMON_CHAT_MARK_INPUT`,
+  `COMMON_CHAT_MARK_MEDIA`) instead of `is_input`. `substr()`, `common_chat_literal_segments()` and the tokenizers use it;
+  literal segments carry `COMMON_CHAT_MARK_INPUT` only, so a media-marked input part still joins its neighbours.
+- `server-common.cpp`, `server-context.cpp`: upstream tokenizes chat media in `process_mtmd_chat_prompt()` with a
+  per-request media marker. `--literal-input-tokens` passes its segments into it (`literal_segments`), cuts each at that
+  marker, sets `parse_special` off for input text and uses `mtmd_tokenize_joined_parts` (adjacent text parts stay one
+  text). `process_mtmd_prompt()` keeps its `segments` argument for the other callers (rerank, decision). The
+  count-tokens route does the same.
+- `qwen3-coder.cpp`: our string-argument delimiter comment and upstream's empty-string lead (#33772) both kept.
+
+**Fork patches the merge broke without a conflict, fixed in the merge commit:**
+- `create_checkpoint()` (ours takes an absolute `n_tokens_ckpt`): upstream's new min-step thinning (#34101) used
+  `n_tokens_cur`; it now uses `n_tokens_ckpt`. Compile error, not a silent bug.
+- Every other `is_input` use (`server-decision.cpp`, `server-realtime.cpp`, `test-chat.cpp`, `test-literal-input.cpp`).
+
+**Checks (CPU only, Vulkan build compiled, no GPU compute):** build clean; ctest subset (chat, chat-peg-parser,
+chat-auto-parser, chat-template, literal-input, server-component, jinja, peg-parser, reasoning-budget,
+empty-reply-guard, sampling, grammar, json-schema, arg-parser, mtmd, kv-cache) 20/20, `test-chat` includes the K2 blocks
+and `test_k2_guard_fields`; `test-llama-archs -b CPU` all 163; `LLAMA_STATE_SEQ_VERSION` stays 4 and
+home-infrastructure's `test-slot-state-version-pin.py` passes; no flag was removed or renamed in `common/arg.cpp`
+since `c3e91d61a`, so every `extraArgs` flag in the values files still exists. The mirror regenerates to the same 130
+patches. Server pytest without the slow tests (`GGML_VK_VISIBLE_DEVICES=1`, the NVIDIA card only): 737 passed, 7 skipped,
+2 failed. The two (`test_n_probs_post_backend_sampling`, `test_grammar_drafts_unless_no_spec_grammar`) fail the same way
+on pristine upstream `0a59041a3` on that GPU, and pass on the CPU backend and on the pre-merge fork binary: an upstream
+Vulkan numerics change on NVIDIA, not the merge. Not checked on AMD. **Not run:** a Qwen4 model, the slot save/restore
+proof, anything on an AMD GPU, the draft acceptance rate.
 
 ## Upstream sync 2026-12-04 (merged upstream `c3e91d61a` = b12994, added 2026-12-04)
 

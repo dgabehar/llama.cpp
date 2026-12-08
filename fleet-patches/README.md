@@ -164,7 +164,7 @@ re-derive the equivalent change against the new upstream code, `git am
 | 0130 | `ac3a8247b` | common, server : add --literal-input-tokens for request text |
 
 This mirror was regenerated on 2026-12-05 (130 patches;
-`BASE=c3e91d61a262592ee475a3f8fd4c48253a0e4432 TIP=HEAD EXCLUDE=38773736370e66abffbdb1af4805612055e87953`).
+`BASE=0a59041a37667478c8dd35f5b37ed264455372ef TIP=HEAD EXCLUDE=38773736370e66abffbdb1af4805612055e87953`).
 `EXCLUDE` leaves out the old rebase-based lineage that the 349 to 353 patch mirrors also carried. 0123 and 0124 are
 upstream cherry-picks that are part of the new base (skip them in `git am`). 0128 is a cherry-pick of upstream PR
 #33710, not in the base. 0125 is the fork's review follow-up (see FLEET.md, "K-pool layout cost under speculative

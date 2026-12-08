@@ -208,7 +208,7 @@ static void test_speech_templates(testing & t) {
             t.assert_equal("parts", prompt, parts.str());
             std::string input;
             for (const auto & part : parts.parts) {
-                input += part.is_input ? part.text : "";
+                input += part.is_input() ? part.text : "";
             }
             t.assert_true("some of the output is input", !input.empty());
             if (!t.assert_true("no tag is input", input.find('<') == std::string::npos)) {
